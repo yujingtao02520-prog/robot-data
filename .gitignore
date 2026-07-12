@@ -1,0 +1,23 @@
+# Local Conda environment
+.conda-env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Original data and processing outputs
+original data/
+out put/
+intermediate/
+parsed data/
+reports/
+
+# Runtime logs and patch leftovers
+Log/
+*.log
+*.orig
+*.rej
+
+# Editor/user-local files
+.idea/
+*.swp
