@@ -14,17 +14,20 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFileDialog,
     QLineEdit,
+    QHBoxLayout,
     QMessageBox,
     QPlainTextEdit,
     QSpinBox,
+    QPushButton,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from program.batch_config import BatchConfig, BatchMetadata, ExtractionOptions, NamingRule
-from program.naming_engine import NamingEngine, NamingTemplate
+from program.naming_engine import NamingEngine
 
 
 class BatchConfigDialog(QDialog):
@@ -138,6 +141,16 @@ class BatchConfigDialog(QDialog):
         self.custom_pattern_edit.setPlaceholderText(r"例如：(?P<store>\w+)_camera_(?P<cam>\d+)")
         form.addRow("正则表达式:", self.custom_pattern_edit)
 
+        rule_actions = QHBoxLayout()
+        self.import_rule_button = QPushButton("导入已保存规则…")
+        self.import_rule_button.clicked.connect(self._import_naming_rule)
+        rule_actions.addWidget(self.import_rule_button)
+        self.export_rule_button = QPushButton("导出当前规则…")
+        self.export_rule_button.clicked.connect(self._export_naming_rule)
+        rule_actions.addWidget(self.export_rule_button)
+        rule_actions.addStretch(1)
+        layout.addLayout(rule_actions)
+
         # 模板说明区域
         layout.addSpacing(10)
         self.template_info_label = QPlainTextEdit()
@@ -219,6 +232,85 @@ class BatchConfigDialog(QDialog):
                 info += f"目录模式：{template.directory_pattern}"
             self.template_info_label.setPlainText(info)
 
+    def _refresh_template_combo(self, selected_id: str | None = None) -> None:
+        """刷新模板列表，并可选中指定模板。"""
+        self.template_combo.clear()
+        for template in self.naming_engine.list_templates():
+            self.template_combo.addItem(template.name, template.id)
+        if selected_id:
+            for index in range(self.template_combo.count()):
+                if self.template_combo.itemData(index) == selected_id:
+                    self.template_combo.setCurrentIndex(index)
+                    break
+
+    def _current_naming_rule(self) -> NamingRule:
+        if self.rule_type_combo.currentData() == "template":
+            return NamingRule(type="template", template_id=self.template_combo.currentData())
+        return NamingRule(
+            type="custom_regex",
+            custom_pattern=self.custom_pattern_edit.text().strip(),
+        )
+
+    def _apply_naming_rule(self, rule: NamingRule) -> None:
+        if rule.type == "template":
+            self.rule_type_combo.setCurrentIndex(0)
+            self._refresh_template_combo(rule.template_id)
+        else:
+            self.rule_type_combo.setCurrentIndex(1)
+            self.custom_pattern_edit.setText(rule.custom_pattern or "")
+
+    def _import_naming_rule(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入命名规则或模板",
+            "configs",
+            "JSON 配置 (*.json);;所有文件 (*)",
+        )
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            if isinstance(data.get("templates"), list):
+                self.naming_engine.load_templates_from_file(Path(path))
+                imported = data["templates"]
+                selected_id = imported[0].get("id") if imported else None
+                self._refresh_template_combo(selected_id)
+                self.rule_type_combo.setCurrentIndex(0)
+                QMessageBox.information(self, "导入成功", f"已导入 {len(imported)} 个命名模板。")
+                return
+
+            rule_data = data.get("naming_rule", data)
+            rule = NamingRule.from_dict(rule_data)
+            if rule.type not in {"template", "custom_regex"}:
+                raise ValueError(f"不支持的规则类型：{rule.type}")
+            self._apply_naming_rule(rule)
+            QMessageBox.information(self, "导入成功", f"已应用命名规则：{Path(path).name}")
+        except Exception as exc:
+            QMessageBox.critical(self, "导入失败", str(exc))
+
+    def _export_naming_rule(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出当前命名规则",
+            "configs/naming_rule.json",
+            "JSON 配置 (*.json)",
+        )
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() != ".json":
+            target = target.with_suffix(".json")
+        payload = {
+            "schema": "robot_data.naming_rule.v1",
+            "naming_rule": self._current_naming_rule().to_dict(),
+        }
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            QMessageBox.information(self, "导出成功", f"命名规则已保存到：\n{target}")
+        except OSError as exc:
+            QMessageBox.critical(self, "导出失败", str(exc))
+
     def get_config(self) -> BatchConfig:
         """获取当前配置"""
         # 元数据
@@ -233,17 +325,7 @@ class BatchConfigDialog(QDialog):
         )
 
         # 命名规则
-        rule_type = self.rule_type_combo.currentData()
-        if rule_type == "template":
-            naming_rule = NamingRule(
-                type="template",
-                template_id=self.template_combo.currentData(),
-            )
-        else:
-            naming_rule = NamingRule(
-                type="custom_regex",
-                custom_pattern=self.custom_pattern_edit.text().strip(),
-            )
+        naming_rule = self._current_naming_rule()
 
         # 提取选项
         extraction_options = ExtractionOptions(
@@ -280,16 +362,7 @@ class BatchConfigDialog(QDialog):
         self.notes_edit.setPlainText(config.metadata.notes)
 
         # 命名规则
-        if config.naming_rule.type == "template":
-            self.rule_type_combo.setCurrentIndex(0)
-            # 找到对应的模板
-            for i in range(self.template_combo.count()):
-                if self.template_combo.itemData(i) == config.naming_rule.template_id:
-                    self.template_combo.setCurrentIndex(i)
-                    break
-        else:
-            self.rule_type_combo.setCurrentIndex(1)
-            self.custom_pattern_edit.setText(config.naming_rule.custom_pattern or "")
+        self._apply_naming_rule(config.naming_rule)
 
         # 提取选项
         if config.extraction_options:

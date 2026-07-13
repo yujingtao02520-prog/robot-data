@@ -20,12 +20,14 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from program.batch_config import BatchConfig
 from program.extractor import ExtractOptions, extract_many, find_intrinsics_file
+from program.gui.data_viewer import DataViewerPage
 
 
 class ExtractWorker(QThread):
@@ -80,6 +82,16 @@ class MainWindow(QMainWindow):
         self._apply_style()
 
     def _build_ui(self) -> None:
+        tabs = QTabWidget(self)
+        tabs.addTab(self._build_extract_page(), "数据解析")
+        tabs.addTab(self._build_viewer_page(), "数据查看")
+        self.setCentralWidget(tabs)
+
+    def _build_viewer_page(self) -> DataViewerPage:
+        # 默认指向项目已有的解析输出目录，便于直接浏览已解析数据
+        return DataViewerPage(default_output_dir=Path("out put"), parent=self)
+
+    def _build_extract_page(self) -> QWidget:
         root = QWidget(self)
         layout = QVBoxLayout(root)
         layout.setContentsMargins(24, 22, 24, 22)
@@ -167,7 +179,7 @@ class MainWindow(QMainWindow):
         self.log.setReadOnly(True)
         self.log.setPlaceholderText("处理日志")
         layout.addWidget(self.log, 1)
-        self.setCentralWidget(root)
+        return root
 
     def _apply_style(self) -> None:
         self.setStyleSheet(

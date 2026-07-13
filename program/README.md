@@ -23,6 +23,39 @@ python -m program gui
 python -m program
 ```
 
+### 查看已经解析的数据
+
+1. 打开“数据查看”标签页；
+2. 选择解析输出根目录（例如 `out put`），也可以直接选择某一个包含
+   `manifest.json` 的 Bag 输出目录；
+3. 左侧按批次选择 Bag，右侧会显示 manifest 信息、RGB 和 Depth 预览；
+4. 使用“上一帧 / 播放 / 下一帧”或帧滑块检查 RGB-D 对齐结果。
+
+输出根目录下可以包含多个 Bag 子目录。没有视频预览的失败 Bag 仍会显示
+manifest 状态，但预览区会提示对应文件不存在。
+
+### 复用命名规则
+
+在批次配置窗口的“命名规则”标签页中：
+
+- “导入已保存规则”可读取独立命名规则 JSON、完整批次配置 JSON，或带
+  `templates` 数组的命名模板库；
+- “导出当前规则”会保存为独立 JSON，之后可直接导入复用；
+- 项目现有模板库位于 `configs/naming_templates.json`。
+
+独立规则文件格式如下：
+
+```json
+{
+  "schema": "robot_data.naming_rule.v1",
+  "naming_rule": {
+    "type": "template",
+    "template_id": "camera_sequence",
+    "custom_pattern": null
+  }
+}
+```
+
 ## CLI
 
 ```bash

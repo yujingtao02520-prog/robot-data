@@ -4,6 +4,7 @@
 # Python caches
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
 # Original data and processing outputs
 original data/
@@ -19,5 +20,7 @@ Log/
 *.rej
 
 # Editor/user-local files
+.claude/
 .idea/
+.DS_Store
 *.swp
