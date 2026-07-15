@@ -13,9 +13,14 @@ intermediate/
 parsed data/
 reports/
 
+# Local test data and visualization outputs (keep scripts/docs, skip data)
+data_test/
+alignment_checks/*.jpg
+
 # Runtime logs and patch leftovers
 Log/
 *.log
+*.bak
 *.orig
 *.rej
 

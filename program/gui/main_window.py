@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QApplication,
@@ -14,6 +15,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -26,13 +28,20 @@ from PyQt6.QtWidgets import (
 )
 
 from program.batch_config import BatchConfig
-from program.extractor import ExtractOptions, extract_many, find_intrinsics_file
+from program.extractor import (
+    ExtractOptions,
+    extract_many,
+    find_intrinsics_file,
+    output_directory_for_bag,
+)
 from program.gui.data_viewer import DataViewerPage
 
 
 class ExtractWorker(QThread):
     progress = pyqtSignal(str, object)
+    bag_succeeded = pyqtSignal(str, object)
     succeeded = pyqtSignal(object)
+    stopped = pyqtSignal(str)
     failed = pyqtSignal(str)
 
     def __init__(
@@ -49,9 +58,20 @@ class ExtractWorker(QThread):
         self.options = options
         self.batch_config = batch_config
         self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()
+
+    def pause(self) -> None:
+        self.pause_event.set()
+
+    def resume(self) -> None:
+        self.pause_event.clear()
+
+    def is_paused(self) -> bool:
+        return self.pause_event.is_set()
 
     def cancel(self) -> None:
         self.cancel_event.set()
+        self.pause_event.clear()
 
     def run(self) -> None:
         try:
@@ -62,9 +82,13 @@ class ExtractWorker(QThread):
                 batch_config=self.batch_config,
                 progress=lambda message, fraction: self.progress.emit(message, fraction),
                 cancel_event=self.cancel_event,
+                pause_event=self.pause_event,
+                bag_completed=lambda bag_path, manifest: self.bag_succeeded.emit(
+                    str(bag_path.resolve()), manifest
+                ),
             )
         except InterruptedError:
-            self.failed.emit("任务已取消")
+            self.stopped.emit("任务已停止")
         except Exception as exc:
             self.failed.emit(str(exc))
         else:
@@ -76,8 +100,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.worker: ExtractWorker | None = None
         self.batch_config: BatchConfig | None = None
+        self._run_total = 0
+        self._run_completed = 0
         self.setWindowTitle("机器人 RGB-D 数据解析器")
-        self.resize(880, 650)
+        self.resize(1280, 760)
         self._build_ui()
         self._apply_style()
 
@@ -120,7 +146,7 @@ class MainWindow(QMainWindow):
         self.clear_button = QPushButton("清空", root)
         self.clear_button.clicked.connect(lambda: self.bag_list.clear())
         row.addWidget(self.clear_button)
-        self.batch_config_button = QPushButton("批次配置…", root)
+        self.batch_config_button = QPushButton("选择商铺 / 工位 / 日期…", root)
         self.batch_config_button.clicked.connect(self._open_batch_config)
         row.addWidget(self.batch_config_button)
         row.addStretch(1)
@@ -162,9 +188,13 @@ class MainWindow(QMainWindow):
         action_row = QHBoxLayout()
         self.status_label = QLabel("就绪", root)
         action_row.addWidget(self.status_label, 1)
-        self.cancel_button = QPushButton("取消", root)
+        self.pause_button = QPushButton("暂停", root)
+        self.pause_button.setEnabled(False)
+        self.pause_button.clicked.connect(self._toggle_pause)
+        action_row.addWidget(self.pause_button)
+        self.cancel_button = QPushButton("停止任务", root)
         self.cancel_button.setEnabled(False)
-        self.cancel_button.clicked.connect(self._cancel)
+        self.cancel_button.clicked.connect(self._stop)
         action_row.addWidget(self.cancel_button)
         self.start_button = QPushButton("开始解析", root)
         self.start_button.setObjectName("primaryButton")
@@ -212,14 +242,32 @@ class MainWindow(QMainWindow):
             return
         self._add_paths(paths)
 
+    @staticmethod
+    def _bag_path_for_item(item: QListWidgetItem) -> Path:
+        stored_path = item.data(Qt.ItemDataRole.UserRole)
+        return Path(stored_path or item.text())
+
+    def _remove_bag_path(self, bag_path: Path) -> None:
+        resolved = bag_path.expanduser().resolve()
+        for index in range(self.bag_list.count()):
+            item = self.bag_list.item(index)
+            if self._bag_path_for_item(item).expanduser().resolve() == resolved:
+                self.bag_list.takeItem(index)
+                return
+
     def _add_paths(self, paths: list[Path]) -> None:
-        existing = {self.bag_list.item(i).text() for i in range(self.bag_list.count())}
+        existing = {
+            str(self._bag_path_for_item(self.bag_list.item(index)))
+            for index in range(self.bag_list.count())
+        }
         paired = 0
         missing = 0
         for path in paths:
             resolved = str(path.expanduser().resolve())
             if resolved not in existing:
-                self.bag_list.addItem(resolved)
+                item = QListWidgetItem(resolved)
+                item.setData(Qt.ItemDataRole.UserRole, resolved)
+                self.bag_list.addItem(item)
                 existing.add(resolved)
             if find_intrinsics_file(Path(resolved)) is not None:
                 paired += 1
@@ -255,47 +303,123 @@ class MainWindow(QMainWindow):
             self.bag_list,
         ):
             widget.setEnabled(not running)
+        self.pause_button.setEnabled(running)
         self.cancel_button.setEnabled(running)
+        if not running:
+            self.pause_button.setText("暂停")
+
+    def _has_succeeded_output(self, bag_path: Path, output_root: Path) -> bool:
+        if self.batch_config is None:
+            return False
+        manifest_path = (
+            output_directory_for_bag(bag_path, output_root, self.batch_config)
+            / "manifest.json"
+        )
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return False
+        if data.get("status") != "succeeded":
+            return False
+        input_bag = data.get("input_bag")
+        if not input_bag:
+            return False
+        return Path(input_bag).expanduser().resolve() == bag_path.expanduser().resolve()
 
     def _start(self) -> None:
-        bags = [Path(self.bag_list.item(i).text()) for i in range(self.bag_list.count())]
+        bags = [self._bag_path_for_item(self.bag_list.item(i)) for i in range(self.bag_list.count())]
         if not bags:
             QMessageBox.warning(self, "没有输入", "请至少选择一个 .bag 文件。")
+            return
+        if self.batch_config is None:
+            QMessageBox.warning(
+                self,
+                "缺少批次配置",
+                "请先点击“选择商铺 / 工位 / 日期”，完成输出批次设置。",
+            )
+            return
+        config_errors = self.batch_config.validate()
+        if config_errors:
+            QMessageBox.warning(
+                self,
+                "批次配置不完整",
+                "\n".join(config_errors),
+            )
             return
         output_text = self.output_edit.text().strip()
         if not output_text:
             QMessageBox.warning(self, "没有输出目录", "请选择输出目录。")
             return
-        output_dir = Path(output_text).expanduser()
+        output_dir = Path(output_text).expanduser().resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        # 使用批次配置的选项，如果没有配置则使用界面选项
-        if self.batch_config and self.batch_config.extraction_options:
-            options = self.batch_config.extraction_options
-        else:
-            options = ExtractOptions(
-                depth_chunk_frames=self.chunk_spin.value(),
-                max_match_delta_ms=float(self.delta_spin.value()),
-            )
-
         self.log.clear()
+        completed_bags = [
+            bag_path
+            for bag_path in bags
+            if self._has_succeeded_output(bag_path, output_dir)
+        ]
+        for bag_path in completed_bags:
+            self._remove_bag_path(bag_path)
+            self.log.appendPlainText(f"✓ 已有成功结果，自动跳过：{bag_path.name}")
+        bags = [bag_path for bag_path in bags if bag_path not in completed_bags]
+        if not bags:
+            self.status_label.setText("所选 Bag 均已完成")
+            self.progress_bar.setValue(100)
+            return
+
+        options = self.batch_config.extraction_options
+        self._run_total = len(bags)
+        self._run_completed = 0
         self.progress_bar.setValue(0)
         self.status_label.setText("正在解析")
         self._set_running(True)
         self.worker = ExtractWorker(bags, output_dir, options, self.batch_config, self)
         self.worker.progress.connect(self._on_progress)
+        self.worker.bag_succeeded.connect(self._on_bag_succeeded)
         self.worker.succeeded.connect(self._on_success)
+        self.worker.stopped.connect(self._on_stopped)
         self.worker.failed.connect(self._on_failure)
         self.worker.finished.connect(self._on_finished)
         self.worker.start()
 
-    def _cancel(self) -> None:
+    def _toggle_pause(self) -> None:
+        if self.worker is None:
+            return
+        if self.worker.is_paused():
+            self.worker.resume()
+            self.pause_button.setText("暂停")
+            self.status_label.setText("正在继续解析…")
+            self.log.appendPlainText("▶ 已请求继续解析")
+        else:
+            self.worker.pause()
+            self.pause_button.setText("继续")
+            self.status_label.setText("正在暂停…")
+            self.log.appendPlainText("⏸ 已请求暂停，正在等待当前帧安全写入")
+
+    def _stop(self) -> None:
         if self.worker is not None:
-            self.status_label.setText("正在取消…")
+            self.status_label.setText("正在停止…")
+            self.pause_button.setEnabled(False)
+            self.cancel_button.setEnabled(False)
             self.worker.cancel()
+
+    def _on_bag_succeeded(self, bag_path: str, manifest: object) -> None:
+        self._run_completed += 1
+        self._remove_bag_path(Path(bag_path))
+        frames = int(manifest.get("matched_frames", 0)) if isinstance(manifest, dict) else 0
+        self.log.appendPlainText(
+            f"✓ 已完成并移出待处理清单：{Path(bag_path).name}（{frames} 对帧）"
+        )
+        if self._run_completed < self._run_total:
+            self.status_label.setText(f"已完成 {self._run_completed}/{self._run_total}，继续解析")
 
     def _on_progress(self, message: str, fraction: object) -> None:
         self.log.appendPlainText(message)
+        if message.startswith("已暂停："):
+            self.status_label.setText("已暂停")
+        elif message.startswith("继续解析："):
+            self.status_label.setText("正在解析")
         if isinstance(fraction, (float, int)):
             self.progress_bar.setValue(round(float(fraction) * 100))
 
@@ -304,6 +428,11 @@ class MainWindow(QMainWindow):
         self.status_label.setText("解析完成")
         self.progress_bar.setValue(100)
         self.log.appendPlainText(f"完成 {len(results)} 个 Bag，共 {frames} 对 RGB-D 帧。")
+
+    def _on_stopped(self, message: str) -> None:
+        self.status_label.setText("已停止")
+        self.log.appendPlainText(message + "；已完成 Bag 已保留，当前 Bag 留在待处理清单。")
+        QMessageBox.information(self, "任务已停止", "已完成结果已保留，可重新开始剩余清单。")
 
     def _on_failure(self, message: str) -> None:
         self.status_label.setText("解析失败")
@@ -365,7 +494,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.worker is not None and self.worker.isRunning():
-            QMessageBox.information(self, "任务运行中", "请先取消任务并等待当前写入安全结束。")
+            QMessageBox.information(self, "任务运行中", "请先继续处理或停止任务，并等待当前写入安全结束。")
             event.ignore()
             return
         event.accept()

@@ -18,6 +18,7 @@
   "extraction_options": {
     "write_rgb_video": true,
     "write_depth_preview": true,
+    "write_rgb_depth_overlay": true,
     "depth_chunk_frames": 120,
     "min_depth_mm": 20.0,
     "max_depth_mm": 5000.0,

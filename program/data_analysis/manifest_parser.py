@@ -38,8 +38,10 @@ class BatchInfo:
     store_name: str = ""
     location_code: str = ""
     operator: str = ""
+    operator_id: str = ""
     collection_date: str = ""
     device_group_id: str = ""
+    notes: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BatchInfo:
@@ -50,8 +52,10 @@ class BatchInfo:
             store_name=tags.get("store_name", ""),
             location_code=tags.get("location_code", ""),
             operator=tags.get("operator", ""),
+            operator_id=tags.get("operator_id", ""),
             collection_date=tags.get("collection_date", ""),
             device_group_id=tags.get("device_group_id", ""),
+            notes=tags.get("notes", ""),
         )
 
 
@@ -75,6 +79,7 @@ class BagManifest:
     batch_info: BatchInfo | None
     has_rgb_video: bool
     has_depth_preview: bool
+    has_rgb_depth_overlay: bool
     calibration_status: str
     device_serial: str = ""
 
@@ -113,6 +118,7 @@ class BagManifest:
             batch_info=batch_info,
             has_rgb_video=outputs.get("rgb_video") is not None,
             has_depth_preview=outputs.get("depth_preview") is not None,
+            has_rgb_depth_overlay=outputs.get("rgb_depth_overlay") is not None,
             calibration_status=calibration.get("status", "unknown"),
             device_serial=calibration.get("device_serial", ""),
         )

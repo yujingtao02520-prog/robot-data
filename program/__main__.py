@@ -18,6 +18,7 @@ def _parser() -> argparse.ArgumentParser:
     extract.add_argument("--max-frames", type=int, default=None, help="仅处理前 N 对帧，用于测试")
     extract.add_argument("--no-rgb-video", action="store_true")
     extract.add_argument("--no-depth-preview", action="store_true")
+    extract.add_argument("--no-rgb-depth-overlay", action="store_true")
     subparsers.add_parser("gui", help="启动 PyQt6 可视化界面")
     return parser
 
@@ -32,6 +33,7 @@ def main() -> int:
     options = ExtractOptions(
         write_rgb_video=not args.no_rgb_video,
         write_depth_preview=not args.no_depth_preview,
+        write_rgb_depth_overlay=not args.no_rgb_depth_overlay,
         depth_chunk_frames=args.depth_chunk_frames,
         max_match_delta_ms=args.max_match_delta_ms,
         max_frames=args.max_frames,

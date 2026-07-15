@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 from program.gui.data_viewer.batch_tree_widget import BatchTreeWidget
+from program.gui.data_viewer.tag_editor_dialog import TagEditorDialog
 from program.gui.data_viewer.viewer_page import DataViewerPage
 
 __all__ = [
     "BatchTreeWidget",
+    "TagEditorDialog",
     "DataViewerPage",
 ]

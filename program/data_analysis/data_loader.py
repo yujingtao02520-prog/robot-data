@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ class BagItem:
     has_csv: bool = False
     has_rgb_video: bool = False
     has_depth_preview: bool = False
+    has_rgb_depth_overlay: bool = False
 
     @classmethod
     def from_manifest(cls, manifest: BagManifest) -> BagItem:
@@ -42,6 +44,7 @@ class BagItem:
             has_csv=True,  # 假设存在，后续检查
             has_rgb_video=manifest.has_rgb_video,
             has_depth_preview=manifest.has_depth_preview,
+            has_rgb_depth_overlay=manifest.has_rgb_depth_overlay,
         )
 
 
@@ -52,8 +55,10 @@ class BatchItem:
     store_name: str = ""
     location_code: str = ""
     operator: str = ""
+    operator_id: str = ""
     collection_date: str = ""
     device_group_id: str = ""
+    notes: str = ""
     bags: list[BagItem] = field(default_factory=list)
     total_frames: int = 0
     total_duration_ms: int = 0
@@ -114,11 +119,14 @@ class DataLoader:
         # 按批次分组
         batches_dict: dict[str, BatchItem] = {}
 
-        # 支持选择包含多个 Bag 的输出根目录，也支持直接选择单个 Bag 输出目录。
+        # 支持输出根目录、商铺_工位目录、日期目录，或单个 Bag 输出目录。
         if (self.output_dir / "manifest.json").is_file():
             bag_dirs = [self.output_dir]
         else:
-            bag_dirs = [path for path in self.output_dir.iterdir() if path.is_dir()]
+            bag_dirs = sorted(
+                manifest_path.parent
+                for manifest_path in self.output_dir.rglob("manifest.json")
+            )
 
         for bag_dir in bag_dirs:
             if not bag_dir.is_dir():
@@ -133,16 +141,20 @@ class DataLoader:
             store_name = ""
             location_code = ""
             operator = ""
+            operator_id = ""
             collection_date = ""
             device_group_id = ""
+            notes = ""
 
             if manifest.batch_info:
                 batch_id = manifest.batch_info.batch_id or batch_id
                 store_name = manifest.batch_info.store_name
                 location_code = manifest.batch_info.location_code
                 operator = manifest.batch_info.operator
+                operator_id = manifest.batch_info.operator_id
                 collection_date = manifest.batch_info.collection_date
                 device_group_id = manifest.batch_info.device_group_id
+                notes = manifest.batch_info.notes
 
             # 创建或获取批次项目
             if batch_id not in batches_dict:
@@ -151,8 +163,10 @@ class DataLoader:
                     store_name=store_name,
                     location_code=location_code,
                     operator=operator,
+                    operator_id=operator_id,
                     collection_date=collection_date,
                     device_group_id=device_group_id,
+                    notes=notes,
                 )
 
             # 检查 CSV 文件是否存在
@@ -174,6 +188,7 @@ class DataLoader:
                 has_csv=has_csv,
                 has_rgb_video=manifest.has_rgb_video,
                 has_depth_preview=manifest.has_depth_preview,
+                has_rgb_depth_overlay=manifest.has_rgb_depth_overlay,
             )
 
             batches_dict[batch_id].add_bag(bag_item)
@@ -304,3 +319,63 @@ class DataLoader:
         self._manifest_cache.clear()
         self._csv_metadata_cache.clear()
         self._csv_data_cache.clear()
+
+    def update_manifest_tags(
+        self,
+        bag_dir: Path,
+        batch_id: str,
+        metadata_tags: dict[str, str],
+    ) -> Path:
+        """原子更新已解析 Bag 的批次标签，并保留一份上次版本备份。"""
+        bag_dir = bag_dir.expanduser().resolve()
+        manifest_path = bag_dir / "manifest.json"
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"找不到 manifest：{manifest_path}")
+
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"manifest 无法读取：{exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("manifest 根节点必须是 JSON 对象")
+        clean_batch_id = batch_id.strip()
+        if not clean_batch_id:
+            raise ValueError("批次 ID 不能为空")
+
+        batch_info = data.get("batch_info")
+        if not isinstance(batch_info, dict):
+            batch_info = {}
+        batch_info["batch_id"] = clean_batch_id
+
+        existing_tags = batch_info.get("metadata_tags")
+        if not isinstance(existing_tags, dict):
+            existing_tags = {}
+        editable_fields = {
+            "store_name",
+            "location_code",
+            "operator",
+            "operator_id",
+            "collection_date",
+            "device_group_id",
+            "notes",
+        }
+        for key in editable_fields:
+            value = str(metadata_tags.get(key, "")).strip()
+            if value:
+                existing_tags[key] = value
+            else:
+                existing_tags.pop(key, None)
+        batch_info["metadata_tags"] = existing_tags
+        data["batch_info"] = batch_info
+
+        backup_path = manifest_path.with_name("manifest.json.bak")
+        temp_path = manifest_path.with_name(".manifest.json.tmp")
+        shutil.copy2(manifest_path, backup_path)
+        try:
+            temp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            temp_path.replace(manifest_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+        self._manifest_cache.pop(bag_dir, None)
+        return backup_path

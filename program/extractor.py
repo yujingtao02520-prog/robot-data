@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import csv
+from copy import deepcopy
 import json
-import shutil
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -11,6 +12,7 @@ from typing import Any, Callable, TYPE_CHECKING, Iterable
 
 
 ProgressCallback = Callable[[str, float | None], None]
+BagCompletedCallback = Callable[[Path, dict[str, Any]], None]
 
 # 类型注解：批次配置（延迟导入以避免循环依赖）
 if TYPE_CHECKING:
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
 class ExtractOptions:
     write_rgb_video: bool = True
     write_depth_preview: bool = True
+    write_rgb_depth_overlay: bool = True
     depth_chunk_frames: int = 120
     min_depth_mm: float = 20.0
     max_depth_mm: float = 5000.0
@@ -29,8 +32,40 @@ class ExtractOptions:
     max_frames: int | None = None
 
 
-def output_directory_for_bag(bag_path: Path, output_root: Path) -> Path:
+_INVALID_PATH_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _safe_path_component(value: str) -> str:
+    cleaned = _INVALID_PATH_CHARS.sub("_", value.strip())
+    return re.sub(r"\s+", "_", cleaned).strip(" ._")
+
+
+def batch_directory_parts(
+    batch_config: BatchConfig | None,
+) -> tuple[str, str]:
+    """生成“商铺_工位”和“日期”两级批次目录名。"""
+    if batch_config is None:
+        return "", ""
+    metadata = batch_config.metadata
+    store = _safe_path_component(metadata.store_name)
+    station = _safe_path_component(metadata.location_code)
+    date = _safe_path_component(metadata.collection_date)
+    if not store or not station or not date:
+        return "", ""
+    return f"{store}_{station}", date
+
+
+def output_directory_for_bag(
+    bag_path: Path,
+    output_root: Path,
+    batch_config: BatchConfig | None = None,
+) -> Path:
+    """输出为“商铺_工位/日期/原始 Bag 名”三层结构。"""
+    store_station, date = batch_directory_parts(batch_config)
+    if store_station and date:
+        return output_root / store_station / date / bag_path.stem
     return output_root / bag_path.stem
+
 
 def find_intrinsics_file(bag_path: Path) -> Path | None:
     candidate = bag_path.with_name(f"{bag_path.stem}_intrinsics.json")
@@ -44,6 +79,10 @@ def inspect_intrinsics(path: Path | None) -> tuple[dict[str, Any] | None, dict[s
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         return None, {"status": "invalid", "source": str(path), "warnings": [str(exc)]}
+    return data, _inspect_calibration_data(data, str(path))
+
+
+def _inspect_calibration_data(data: dict[str, Any], source: str) -> dict[str, Any]:
     camera = data.get("camera_param") or {}
     rgb = camera.get("rgb_intrinsic") or {}
     depth = camera.get("depth_intrinsic") or {}
@@ -60,15 +99,95 @@ def inspect_intrinsics(path: Path | None) -> tuple[dict[str, Any] | None, dict[s
     if len(translation) != 3:
         warnings.append("Depth-to-Color 平移向量缺失或不完整")
     status = "complete" if not warnings else "incomplete"
-    return data, {
+    return {
         "status": status,
-        "source": str(path),
+        "source": source,
         "schema": data.get("schema"),
         "device_serial": (data.get("device") or {}).get("serial_number"),
         "rgb_size": [rgb.get("width"), rgb.get("height")],
         "depth_size": [depth.get("width"), depth.get("height")],
         "warnings": warnings,
     }
+
+
+def _sdk_intrinsic_dict(intrinsic: Any) -> dict[str, Any]:
+    fx, fy = float(intrinsic.fx), float(intrinsic.fy)
+    cx, cy = float(intrinsic.cx), float(intrinsic.cy)
+    return {
+        "width": int(intrinsic.width),
+        "height": int(intrinsic.height),
+        "fx": fx,
+        "fy": fy,
+        "cx": cx,
+        "cy": cy,
+        "camera_matrix": [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+    }
+
+
+def _sdk_distortion_dict(distortion: Any) -> dict[str, float]:
+    return {
+        name: float(getattr(distortion, name))
+        for name in ("k1", "k2", "k3", "k4", "k5", "k6", "p1", "p2")
+    }
+
+
+def _flatten_numeric(values: Any) -> list[float]:
+    if hasattr(values, "reshape") and hasattr(values, "tolist"):
+        values = values.reshape(-1).tolist()
+    elif hasattr(values, "tolist"):
+        values = values.tolist()
+    flattened: list[float] = []
+    for value in values:
+        if isinstance(value, (list, tuple)):
+            flattened.extend(float(item) for item in value)
+        else:
+            flattened.append(float(value))
+    return flattened
+
+
+def _sdk_extrinsic_dict(extrinsic: Any) -> dict[str, Any]:
+    rotation = _flatten_numeric(extrinsic.rot)
+    translation = _flatten_numeric(extrinsic.transform)
+    if len(rotation) != 9 or len(translation) != 3:
+        raise ValueError("SDK 返回的 Depth-to-Color 外参维度不正确")
+    return {
+        "rotation_row_major": rotation,
+        "rotation_matrix": [rotation[0:3], rotation[3:6], rotation[6:9]],
+        "translation_mm": translation,
+    }
+
+
+def _merge_sdk_calibration(
+    existing: dict[str, Any] | None,
+    camera_param: Any,
+    bag_path: Path,
+) -> dict[str, Any]:
+    """将 Bag 回放时 SDK 返回的完整标定写入侧车标定数据。"""
+    data = deepcopy(existing) if existing else {}
+    data.setdefault("schema", "multi_camera_datacollect.orbbec_camera_intrinsics.v1")
+    camera = dict(data.get("camera_param") or {})
+    camera["rgb_intrinsic"] = _sdk_intrinsic_dict(camera_param.rgb_intrinsic)
+    camera["depth_intrinsic"] = _sdk_intrinsic_dict(camera_param.depth_intrinsic)
+    rgb_distortion = dict(camera.get("rgb_distortion") or {})
+    rgb_distortion.update(_sdk_distortion_dict(camera_param.rgb_distortion))
+    camera["rgb_distortion"] = rgb_distortion
+    depth_distortion = dict(camera.get("depth_distortion") or {})
+    depth_distortion.update(_sdk_distortion_dict(camera_param.depth_distortion))
+    camera["depth_distortion"] = depth_distortion
+    camera["depth_to_color_extrinsic"] = _sdk_extrinsic_dict(camera_param.transform)
+    data["camera_param"] = camera
+    data["calibration_extraction"] = {
+        "source": "bag_playback_sdk",
+        "bag_path": str(bag_path),
+        "method": "Pipeline.get_camera_param",
+    }
+    return data
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
 
 
 def _load_runtime() -> tuple[Any, Any, dict[str, Any]]:
@@ -78,21 +197,25 @@ def _load_runtime() -> tuple[Any, Any, dict[str, Any]]:
     import cv2
     import numpy as np
     from pyorbbecsdk import (
+        AlignFilter,
         Config,
         OBFormat,
         OBFrameAggregateOutputMode,
         OBPlaybackStatus,
         OBSensorType,
+        OBStreamType,
         Pipeline,
         PlaybackDevice,
     )
 
     return cv2, np, {
+        "AlignFilter": AlignFilter,
         "Config": Config,
         "OBFormat": OBFormat,
         "OBFrameAggregateOutputMode": OBFrameAggregateOutputMode,
         "OBPlaybackStatus": OBPlaybackStatus,
         "OBSensorType": OBSensorType,
+        "OBStreamType": OBStreamType,
         "Pipeline": Pipeline,
         "PlaybackDevice": PlaybackDevice,
     }
@@ -159,6 +282,27 @@ def _even(image: Any) -> Any:
     return image[: height - height % 2, : width - width % 2]
 
 
+def _depth_colormap(
+    depth_raw: Any,
+    depth_scale: float,
+    min_depth_mm: float,
+    max_depth_mm: float,
+    cv2: Any,
+    np: Any,
+) -> tuple[Any, Any]:
+    depth_mm = depth_raw.astype(np.float32) * depth_scale
+    valid = (depth_mm >= min_depth_mm) & (depth_mm <= max_depth_mm)
+    normalized = np.clip(
+        (depth_mm - min_depth_mm) / (max_depth_mm - min_depth_mm),
+        0.0,
+        1.0,
+    )
+    depth_8 = (normalized * 255.0).astype(np.uint8)
+    preview = cv2.applyColorMap(depth_8, cv2.COLORMAP_JET)
+    preview[~valid] = 0
+    return preview, valid
+
+
 def _write_depth_chunk(
     output_dir: Path,
     chunk_index: int,
@@ -193,6 +337,7 @@ def extract_bag(
     *,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     options = options or ExtractOptions()
     bag_path = bag_path.expanduser().resolve()
@@ -205,20 +350,23 @@ def extract_bag(
         raise ValueError("max_frames 必须大于 0")
 
     cv2, np, sdk = _load_runtime()
-    output_dir = output_directory_for_bag(bag_path, output_root)
+    output_dir = output_directory_for_bag(bag_path, output_root, batch_config)
     depth_dir = output_dir / "depth"
     output_dir.mkdir(parents=True, exist_ok=True)
     depth_dir.mkdir(parents=True, exist_ok=True)
     intrinsics_path = find_intrinsics_file(bag_path)
-    _, calibration = inspect_intrinsics(intrinsics_path)
-    if intrinsics_path is not None:
-        shutil.copy2(intrinsics_path, output_dir / "camera_intrinsics.json")
+    calibration_data, calibration = inspect_intrinsics(intrinsics_path)
+    calibration_output_path = output_dir / "camera_intrinsics.json"
+    if calibration_data is not None:
+        _write_json_atomic(calibration_output_path, calibration_data)
 
     status_lock = threading.Lock()
     playback_status: Any | None = None
     pipeline = None
+    align_filter = None
     rgb_writer = None
     depth_writer = None
+    overlay_writer = None
     match_file = None
     started_at = time.time()
     frame_count = 0
@@ -233,6 +381,13 @@ def extract_bag(
     depth_scale_values: list[float] = []
     rgb_size: tuple[int, int] | None = None
     depth_size: tuple[int, int] | None = None
+    aligned_depth_size: tuple[int, int] | None = None
+    calibration_extracted = False
+    spatial_alignment: dict[str, Any] = {
+        "status": "not_requested" if not options.write_rgb_depth_overlay else "pending",
+        "method": "Orbbec AlignFilter",
+        "target_stream": "color",
+    }
     duration_ms = 0
 
     def report(message: str, fraction: float | None = None) -> None:
@@ -260,6 +415,8 @@ def extract_bag(
         except Exception:
             pass
         pipeline.start(config)
+        if options.write_rgb_depth_overlay:
+            align_filter = sdk["AlignFilter"](sdk["OBStreamType"].COLOR_STREAM)
 
         match_file = matches_path.open("w", encoding="utf-8", newline="")
         match_writer = csv.DictWriter(
@@ -286,7 +443,18 @@ def extract_bag(
 
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("用户取消任务")
+                raise InterruptedError("用户停止任务")
+            if pause_event is not None and pause_event.is_set():
+                playback.pause()
+                report(f"已暂停：{bag_path.name}", None)
+                while pause_event.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("用户停止任务")
+                    time.sleep(0.05)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("用户停止任务")
+                playback.resume()
+                report(f"继续解析：{bag_path.name}", None)
             frames = pipeline.wait_for_frames(100)
             if frames is None:
                 with status_lock:
@@ -306,6 +474,30 @@ def extract_bag(
                 rejected_count += 1
                 continue
             empty_polls = 0
+
+            if not calibration_extracted:
+                try:
+                    camera_param = pipeline.get_camera_param()
+                    calibration_data = _merge_sdk_calibration(
+                        calibration_data,
+                        camera_param,
+                        bag_path,
+                    )
+                    _write_json_atomic(calibration_output_path, calibration_data)
+                    calibration = _inspect_calibration_data(
+                        calibration_data,
+                        str(calibration_output_path),
+                    )
+                    calibration["method"] = "Pipeline.get_camera_param"
+                    calibration_extracted = True
+                    report("已从 Bag/SDK 提取完整相机内参与 Depth-to-Color 外参", None)
+                except Exception as exc:
+                    calibration_extracted = True
+                    if options.write_rgb_depth_overlay:
+                        raise RuntimeError(
+                            f"无法从 Bag/SDK 提取完整相机标定：{exc}"
+                        ) from exc
+                    report(f"标定提取警告：{exc}", None)
 
             bgr = _color_to_bgr(color, cv2, np, sdk["OBFormat"])
             if bgr is None:
@@ -327,8 +519,68 @@ def extract_bag(
                 else "delta_exceeded"
             )
 
-            if rgb_writer is None and options.write_rgb_video:
+            if rgb_size is None:
                 rgb_size = (rgb_width, rgb_height)
+            if depth_size is None:
+                depth_size = (depth.get_width(), depth.get_height())
+
+            overlay = None
+            if align_filter is not None:
+                aligned_result = align_filter.process(frames)
+                if aligned_result is None:
+                    raise RuntimeError("AlignFilter 未返回对齐 FrameSet")
+                aligned_frames = aligned_result.as_frame_set()
+                aligned_color = aligned_frames.get_color_frame()
+                aligned_depth = aligned_frames.get_depth_frame()
+                if aligned_color is None or aligned_depth is None:
+                    raise RuntimeError("AlignFilter 输出缺少 Color 或 Depth 帧")
+                aligned_bgr = _color_to_bgr(aligned_color, cv2, np, sdk["OBFormat"])
+                if aligned_bgr is None:
+                    raise RuntimeError("无法解码 AlignFilter 输出的 Color 帧")
+                aligned_bgr = _even(aligned_bgr)
+                aligned_depth_raw = np.frombuffer(
+                    aligned_depth.get_data(),
+                    dtype=np.uint16,
+                ).reshape(
+                    (aligned_depth.get_height(), aligned_depth.get_width())
+                ).copy()
+                aligned_preview, aligned_valid = _depth_colormap(
+                    aligned_depth_raw,
+                    float(aligned_depth.get_depth_scale()),
+                    options.min_depth_mm,
+                    options.max_depth_mm,
+                    cv2,
+                    np,
+                )
+                if aligned_preview.shape[:2] != aligned_bgr.shape[:2]:
+                    raise RuntimeError(
+                        "AlignFilter 输出尺寸不一致："
+                        f"Color={aligned_bgr.shape[1]}x{aligned_bgr.shape[0]}，"
+                        f"Depth={aligned_preview.shape[1]}x{aligned_preview.shape[0]}"
+                    )
+                overlay_alpha = 0.45
+                blended = cv2.addWeighted(
+                    aligned_bgr,
+                    1.0 - overlay_alpha,
+                    aligned_preview,
+                    overlay_alpha,
+                    0.0,
+                )
+                overlay = aligned_bgr.copy()
+                overlay[aligned_valid] = blended[aligned_valid]
+                aligned_depth_size = (
+                    aligned_depth.get_width(),
+                    aligned_depth.get_height(),
+                )
+                spatial_alignment = {
+                    "status": "succeeded",
+                    "method": "Orbbec AlignFilter",
+                    "target_stream": "color",
+                    "aligned_depth_size": list(aligned_depth_size),
+                    "overlay_alpha": overlay_alpha,
+                }
+
+            if rgb_writer is None and options.write_rgb_video:
                 rgb_writer = cv2.VideoWriter(
                     str(output_dir / "rgb.mp4"),
                     cv2.VideoWriter_fourcc(*"mp4v"),
@@ -343,7 +595,6 @@ def extract_bag(
                 rgb_writer.write(bgr)
 
             if depth_writer is None and options.write_depth_preview:
-                depth_size = (depth.get_width(), depth.get_height())
                 depth_writer = cv2.VideoWriter(
                     str(output_dir / "depth_preview.mp4"),
                     cv2.VideoWriter_fourcc(*"mp4v"),
@@ -353,18 +604,27 @@ def extract_bag(
                 if not depth_writer.isOpened():
                     raise RuntimeError("无法创建 Depth 预览 MP4")
             if depth_writer is not None:
-                depth_mm = depth_raw.astype(np.float32) * depth_scale
-                valid = (depth_mm >= options.min_depth_mm) & (depth_mm <= options.max_depth_mm)
-                normalized = np.clip(
-                    (depth_mm - options.min_depth_mm)
-                    / (options.max_depth_mm - options.min_depth_mm),
-                    0.0,
-                    1.0,
+                preview, _ = _depth_colormap(
+                    depth_raw,
+                    depth_scale,
+                    options.min_depth_mm,
+                    options.max_depth_mm,
+                    cv2,
+                    np,
                 )
-                depth_8 = (normalized * 255.0).astype(np.uint8)
-                preview = cv2.applyColorMap(depth_8, cv2.COLORMAP_JET)
-                preview[~valid] = 0
                 depth_writer.write(preview)
+
+            if overlay_writer is None and overlay is not None:
+                overlay_writer = cv2.VideoWriter(
+                    str(output_dir / "rgb_depth_overlay.mp4"),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    _frame_fps(color, options.default_fps),
+                    (overlay.shape[1], overlay.shape[0]),
+                )
+                if not overlay_writer.isOpened():
+                    raise RuntimeError("无法创建 RGB-Depth 叠加预览 MP4")
+            if overlay_writer is not None and overlay is not None:
+                overlay_writer.write(overlay)
 
             chunk_name = f"depth_{depth_chunk_index:05d}.npz"
             chunk_offset = len(depth_chunk)
@@ -436,6 +696,7 @@ def extract_bag(
             "frames_written": frame_count,
             "options": asdict(options),
             "calibration": calibration,
+            "spatial_alignment": spatial_alignment,
         }
         manifest_path.write_text(json.dumps(failure, ensure_ascii=False, indent=2), encoding="utf-8")
         raise
@@ -446,6 +707,8 @@ def extract_bag(
             rgb_writer.release()
         if depth_writer is not None:
             depth_writer.release()
+        if overlay_writer is not None:
+            overlay_writer.release()
         if pipeline is not None:
             try:
                 pipeline.stop()
@@ -467,8 +730,10 @@ def extract_bag(
                 "store_name": batch_config.metadata.store_name,
                 "location_code": batch_config.metadata.location_code,
                 "operator": batch_config.metadata.operator,
+                "operator_id": batch_config.metadata.operator_id,
                 "collection_date": batch_config.metadata.collection_date,
                 "device_group_id": batch_config.metadata.device_group_id,
+                "notes": batch_config.metadata.notes,
             }
         }
         # 移除空值
@@ -503,10 +768,14 @@ def extract_bag(
             "matches_csv": matches_path.name,
             "rgb_video": "rgb.mp4" if options.write_rgb_video else None,
             "depth_preview": "depth_preview.mp4" if options.write_depth_preview else None,
+            "rgb_depth_overlay": (
+                "rgb_depth_overlay.mp4" if overlay_writer is not None else None
+            ),
             "depth_directory": "depth",
         },
         "options": asdict(options),
         "calibration": calibration,
+        "spatial_alignment": spatial_alignment,
     }
 
     # 添加批次信息（如果有）
@@ -525,19 +794,24 @@ def extract_many(
     *,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    bag_completed: BagCompletedCallback | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for bag_path in bag_paths:
         if cancel_event is not None and cancel_event.is_set():
-            break
-        results.append(
-            extract_bag(
-                Path(bag_path),
-                output_root,
-                options,
-                batch_config=batch_config,
-                progress=progress,
-                cancel_event=cancel_event,
-            )
+            raise InterruptedError("用户停止任务")
+        resolved_bag = Path(bag_path)
+        manifest = extract_bag(
+            resolved_bag,
+            output_root,
+            options,
+            batch_config=batch_config,
+            progress=progress,
+            cancel_event=cancel_event,
+            pause_event=pause_event,
         )
+        results.append(manifest)
+        if bag_completed is not None:
+            bag_completed(resolved_bag, manifest)
     return results

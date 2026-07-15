@@ -4,17 +4,20 @@
 """
 from __future__ import annotations
 
+from html import escape
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (
+    QDialog,
     QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -27,6 +30,7 @@ from PyQt6.QtWidgets import (
 from program.data_analysis.data_loader import BatchItem, BagItem, DataLoader
 from program.data_analysis.statistics import StatisticsCalculator
 from program.gui.data_viewer.batch_tree_widget import BatchTreeWidget
+from program.gui.data_viewer.tag_editor_dialog import TagEditorDialog
 
 
 class DataViewerPage(QWidget):
@@ -41,8 +45,12 @@ class DataViewerPage(QWidget):
     def __init__(self, default_output_dir: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._data_loader: DataLoader | None = None
+        self._batches: list[BatchItem] = []
+        self._selected_batch: BatchItem | None = None
+        self._selected_bag: BagItem | None = None
         self._rgb_capture = None
         self._depth_capture = None
+        self._overlay_capture = None
         self._frame_count = 0
         self._current_frame = 0
         self._preview_fps = 30.0
@@ -87,6 +95,14 @@ class DataViewerPage(QWidget):
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
+        detail_actions = QHBoxLayout()
+        detail_actions.addWidget(QLabel("数据详情"))
+        detail_actions.addStretch(1)
+        self._edit_tags_button = QPushButton("修改标签…")
+        self._edit_tags_button.setEnabled(False)
+        self._edit_tags_button.clicked.connect(self._on_edit_tags)
+        detail_actions.addWidget(self._edit_tags_button)
+        right_layout.addLayout(detail_actions)
         self._detail = QTextEdit()
         self._detail.setReadOnly(True)
         self._detail.setPlaceholderText("选择左侧的 bag 或批次查看详情")
@@ -115,7 +131,7 @@ class DataViewerPage(QWidget):
         rgb_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._rgb_view = QLabel("选择一个已解析 Bag")
         self._rgb_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._rgb_view.setMinimumSize(280, 180)
+        self._rgb_view.setMinimumSize(220, 160)
         self._rgb_view.setStyleSheet("background:#111827;color:#94a3b8;border-radius:5px;")
         rgb_box.addWidget(rgb_title)
         rgb_box.addWidget(self._rgb_view, 1)
@@ -126,11 +142,24 @@ class DataViewerPage(QWidget):
         depth_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._depth_view = QLabel("选择一个已解析 Bag")
         self._depth_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._depth_view.setMinimumSize(280, 180)
+        self._depth_view.setMinimumSize(220, 160)
         self._depth_view.setStyleSheet("background:#111827;color:#94a3b8;border-radius:5px;")
         depth_box.addWidget(depth_title)
         depth_box.addWidget(self._depth_view, 1)
         views.addLayout(depth_box, 1)
+
+        overlay_box = QVBoxLayout()
+        overlay_title = QLabel("RGB + Aligned Depth")
+        overlay_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._overlay_view = QLabel("选择一个已解析 Bag")
+        self._overlay_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._overlay_view.setMinimumSize(220, 160)
+        self._overlay_view.setStyleSheet(
+            "background:#111827;color:#94a3b8;border-radius:5px;"
+        )
+        overlay_box.addWidget(overlay_title)
+        overlay_box.addWidget(self._overlay_view, 1)
+        views.addLayout(overlay_box, 1)
         layout.addLayout(views, 1)
 
         controls = QHBoxLayout()
@@ -158,7 +187,7 @@ class DataViewerPage(QWidget):
     def _release_preview(self) -> None:
         self._play_timer.stop()
         self._play_button.setText("播放")
-        for capture_name in ("_rgb_capture", "_depth_capture"):
+        for capture_name in ("_rgb_capture", "_depth_capture", "_overlay_capture"):
             capture = getattr(self, capture_name, None)
             if capture is not None:
                 capture.release()
@@ -179,6 +208,7 @@ class DataViewerPage(QWidget):
 
         rgb_path = bag_dir / "rgb.mp4"
         depth_path = bag_dir / "depth_preview.mp4"
+        overlay_path = bag_dir / "rgb_depth_overlay.mp4"
         if rgb_path.is_file():
             capture = cv2.VideoCapture(str(rgb_path))
             if capture.isOpened():
@@ -187,11 +217,24 @@ class DataViewerPage(QWidget):
             capture = cv2.VideoCapture(str(depth_path))
             if capture.isOpened():
                 self._depth_capture = capture
+        if overlay_path.is_file():
+            capture = cv2.VideoCapture(str(overlay_path))
+            if capture.isOpened():
+                self._overlay_capture = capture
 
-        captures = [capture for capture in (self._rgb_capture, self._depth_capture) if capture is not None]
+        captures = [
+            capture
+            for capture in (
+                self._rgb_capture,
+                self._depth_capture,
+                self._overlay_capture,
+            )
+            if capture is not None
+        ]
         if not captures:
             self._rgb_view.setText("没有 RGB 视频")
             self._depth_view.setText("没有 Depth 预览")
+            self._overlay_view.setText("没有 RGB-Depth 叠加预览")
             return
 
         counts = [max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT))) for capture in captures]
@@ -201,6 +244,7 @@ class DataViewerPage(QWidget):
         if self._frame_count <= 0:
             self._rgb_view.setText("视频帧数无效")
             self._depth_view.setText("视频帧数无效")
+            self._overlay_view.setText("视频帧数无效")
             return
 
         self._frame_slider.setRange(0, self._frame_count - 1)
@@ -235,6 +279,7 @@ class DataViewerPage(QWidget):
         self._current_frame = frame_index
         rgb_pixmap = self._capture_pixmap(self._rgb_capture, frame_index)
         depth_pixmap = self._capture_pixmap(self._depth_capture, frame_index)
+        overlay_pixmap = self._capture_pixmap(self._overlay_capture, frame_index)
         if rgb_pixmap is not None:
             self._rgb_view.setPixmap(
                 rgb_pixmap.scaled(self._rgb_view.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
@@ -247,6 +292,16 @@ class DataViewerPage(QWidget):
             )
         else:
             self._depth_view.setText("没有 Depth 预览")
+        if overlay_pixmap is not None:
+            self._overlay_view.setPixmap(
+                overlay_pixmap.scaled(
+                    self._overlay_view.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            self._overlay_view.setText("没有 RGB-Depth 叠加预览")
         self._frame_slider.blockSignals(True)
         self._frame_slider.setValue(frame_index)
         self._frame_slider.blockSignals(False)
@@ -309,6 +364,10 @@ class DataViewerPage(QWidget):
 
     def _on_refresh(self) -> None:
         self._release_preview()
+        self._selected_batch = None
+        self._selected_bag = None
+        self._edit_tags_button.setEnabled(False)
+        self._batches = []
         text = self._output_edit.text().strip()
         if not text:
             return
@@ -318,14 +377,14 @@ class DataViewerPage(QWidget):
             return
 
         self._data_loader = DataLoader(output_dir)
-        batches = self._data_loader.scan_batches()
-        self._tree.load_batches(batches)
-        self._update_summary(batches)
+        self._batches = self._data_loader.scan_batches()
+        self._tree.load_batches(self._batches)
+        self._update_summary(self._batches)
 
-        bag_count = sum(len(b.bags) for b in batches)
+        bag_count = sum(len(b.bags) for b in self._batches)
         if bag_count:
             self._detail.setPlainText(
-                f"已加载 {len(batches)} 个批次、{bag_count} 个 Bag。\n目录：{output_dir}\n"
+                f"已加载 {len(self._batches)} 个批次、{bag_count} 个 Bag。\n目录：{output_dir}\n"
                 "请在左侧选择一个 Bag 查看 RGB/Depth。"
             )
         else:
@@ -333,17 +392,23 @@ class DataViewerPage(QWidget):
 
     # ---- 详情更新 ----
     def _on_batch_selected(self, batch: BatchItem) -> None:
+        self._selected_batch = batch
+        self._selected_bag = None
+        self._edit_tags_button.setEnabled(bool(batch.bags))
         self._release_preview()
         self._rgb_view.setText("选择批次中的一个 Bag 预览")
         self._depth_view.setText("选择批次中的一个 Bag 预览")
+        self._overlay_view.setText("选择批次中的一个 Bag 预览")
         summary = batch.get_summary()
         rows = [
             ("批次 ID", batch.batch_id),
             ("门店", batch.store_name or "—"),
-            ("位置编码", batch.location_code or "—"),
+            ("工位 / 位置", batch.location_code or "—"),
             ("操作人", batch.operator or "—"),
+            ("人工号", batch.operator_id or "—"),
             ("采集日期", batch.collection_date or "—"),
-            ("设备组 ID", batch.device_group_id or "—"),
+            ("硬盘 / 设备组", batch.device_group_id or "—"),
+            ("备注", batch.notes or "—"),
             ("Bag 数", str(summary.total_bags)),
             ("总帧数", StatisticsCalculator.format_frames(summary.total_frames)),
             ("总时长", StatisticsCalculator.format_duration(summary.total_duration_ms)),
@@ -356,6 +421,9 @@ class DataViewerPage(QWidget):
         self._detail.setHtml(self._render_table(batch.batch_id, rows))
 
     def _on_bag_selected(self, bag: BagItem) -> None:
+        self._selected_batch = None
+        self._selected_bag = bag
+        self._edit_tags_button.setEnabled(bag.manifest is not None)
         title = Path(bag.input_bag).stem if bag.input_bag else "bag"
 
         if bag.manifest is None:
@@ -363,6 +431,7 @@ class DataViewerPage(QWidget):
             self._detail.setPlainText(f"{title}\n（无 manifest）")
             self._rgb_view.setText("无 manifest")
             self._depth_view.setText("无 manifest")
+            self._overlay_view.setText("无 manifest")
             return
 
         m = bag.manifest
@@ -372,7 +441,18 @@ class DataViewerPage(QWidget):
         if self._data_loader is not None:
             csv_meta = self._data_loader.get_csv_metadata(bag.output_dir)
 
-        rows = [
+        info = m.batch_info
+        tag_rows = [
+            ("批次 ID", info.batch_id),
+            ("门店", info.store_name or "—"),
+            ("工位 / 位置", info.location_code or "—"),
+            ("操作人", info.operator or "—"),
+            ("人工号", info.operator_id or "—"),
+            ("采集日期", info.collection_date or "—"),
+            ("硬盘 / 设备组", info.device_group_id or "—"),
+            ("备注", info.notes or "—"),
+        ] if info else []
+        rows = tag_rows + [
             ("状态", m.status),
             ("输入文件", m.input_bag),
             ("输出目录", m.output_dir),
@@ -394,6 +474,7 @@ class DataViewerPage(QWidget):
             ("设备序列号", m.device_serial or "—"),
             ("RGB 视频", "✓" if m.has_rgb_video else "✗"),
             ("Depth 预览", "✓" if m.has_depth_preview else "✗"),
+            ("RGB-Depth 叠加", "✓" if m.has_rgb_depth_overlay else "✗"),
         ]
         if csv_meta:
             rows.append(("CSV 行数", f"{csv_meta.get('row_count', 0):,}"))
@@ -401,6 +482,77 @@ class DataViewerPage(QWidget):
 
         self._detail.setHtml(self._render_table(title, rows))
         self._load_preview(bag.output_dir)
+
+    def _selected_tag_targets(self) -> tuple[BagItem | None, list[BagItem], bool]:
+        """返回标签编辑的源 Bag、同批次 Bag 和是否强制批量应用。"""
+        if self._selected_batch is not None:
+            bags = list(self._selected_batch.bags)
+            return (bags[0] if bags else None), bags, True
+        if self._selected_bag is None:
+            return None, [], False
+        for batch in self._batches:
+            if any(bag.output_dir == self._selected_bag.output_dir for bag in batch.bags):
+                return self._selected_bag, list(batch.bags), False
+        return self._selected_bag, [self._selected_bag], False
+
+    def _on_edit_tags(self) -> None:
+        if self._data_loader is None:
+            return
+        source, batch_bags, force_all = self._selected_tag_targets()
+        if source is None or source.manifest is None:
+            QMessageBox.warning(self, "无法修改", "请先选择一个带 manifest 的 Bag 或批次。")
+            return
+
+        info = source.manifest.batch_info
+        tags = {
+            "store_name": info.store_name if info else "",
+            "location_code": info.location_code if info else "",
+            "operator": info.operator if info else "",
+            "operator_id": info.operator_id if info else "",
+            "collection_date": info.collection_date if info else "",
+            "device_group_id": info.device_group_id if info else "",
+            "notes": info.notes if info else "",
+        }
+        dialog = TagEditorDialog(
+            info.batch_id if info else "",
+            tags,
+            target_count=len(batch_bags),
+            force_all=force_all,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        targets = batch_bags if force_all or dialog.apply_to_batch() else [source]
+        selected_output = source.output_dir.resolve()
+        try:
+            for bag in targets:
+                self._data_loader.update_manifest_tags(
+                    bag.output_dir,
+                    dialog.batch_id(),
+                    dialog.metadata_tags(),
+                )
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "保存失败", str(exc))
+            return
+
+        self._on_refresh()
+        refreshed_bag = next(
+            (
+                bag
+                for batch in self._batches
+                for bag in batch.bags
+                if bag.output_dir.resolve() == selected_output
+            ),
+            None,
+        )
+        if refreshed_bag is not None:
+            self._on_bag_selected(refreshed_bag)
+        QMessageBox.information(
+            self,
+            "标签已保存",
+            f"已更新 {len(targets)} 个 manifest。\n原版本保存在各目录的 manifest.json.bak。",
+        )
 
     # ---- 汇总 ----
     def _update_summary(self, batches: list[BatchItem]) -> None:
@@ -435,11 +587,11 @@ class DataViewerPage(QWidget):
     def _render_table(title: str, rows: list[tuple[str, str]]) -> str:
         """渲染键值对为简单的 HTML 表格。"""
         body = "".join(
-            f"<tr><td style='color:#66717f;padding:3px 14px 3px 0;white-space:nowrap;'>{k}</td>"
-            f"<td style='padding:3px 0;'>{v}</td></tr>"
+            f"<tr><td style='color:#66717f;padding:3px 14px 3px 0;white-space:nowrap;'>{escape(str(k))}</td>"
+            f"<td style='padding:3px 0;'>{escape(str(v))}</td></tr>"
             for k, v in rows
         )
         return (
-            f"<h3 style='color:#14233b;margin:0 0 8px 0;'>{title}</h3>"
+            f"<h3 style='color:#14233b;margin:0 0 8px 0;'>{escape(title)}</h3>"
             f"<table>{body}</table>"
         )

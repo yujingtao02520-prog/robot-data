@@ -7,8 +7,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QDate, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
@@ -26,7 +27,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from program.batch_config import BatchConfig, BatchMetadata, ExtractionOptions, NamingRule
+from program.batch_config import (
+    STORE_WORKSTATION_PRESETS,
+    BatchConfig,
+    BatchMetadata,
+    ExtractionOptions,
+    NamingRule,
+)
 from program.naming_engine import NamingEngine
 
 
@@ -84,13 +91,17 @@ class BatchConfigDialog(QDialog):
         layout = QFormLayout(tab)
 
         # 必填字段
-        self.store_name_edit = QLineEdit()
-        self.store_name_edit.setPlaceholderText("例如：上海虹口店")
-        layout.addRow("门店名称*:", self.store_name_edit)
+        self.store_name_combo = QComboBox()
+        self.store_name_combo.addItem("请选择商铺…", "")
+        for store_name, _ in STORE_WORKSTATION_PRESETS:
+            self.store_name_combo.addItem(store_name, store_name)
+        self.store_name_combo.currentIndexChanged.connect(self._on_store_changed)
+        layout.addRow("商铺*:", self.store_name_combo)
 
-        self.location_code_edit = QLineEdit()
-        self.location_code_edit.setPlaceholderText("例如：SH-HK-001")
-        layout.addRow("位置编码:", self.location_code_edit)
+        self.location_code_combo = QComboBox()
+        self.location_code_combo.addItem("请先选择商铺…", "")
+        self.location_code_combo.setEnabled(False)
+        layout.addRow("工位*:", self.location_code_combo)
 
         self.operator_edit = QLineEdit()
         self.operator_edit.setPlaceholderText("操作人姓名")
@@ -101,22 +112,62 @@ class BatchConfigDialog(QDialog):
         layout.addRow("人工号:", self.operator_id_edit)
 
         # 日期选择
-        from PyQt6.QtCore import QDate
         self.collection_date_edit = QDateEdit()
         self.collection_date_edit.setCalendarPopup(True)
         self.collection_date_edit.setDisplayFormat("yyyy-MM-dd")
         self.collection_date_edit.setDate(QDate.currentDate())
-        layout.addRow("采集日期:", self.collection_date_edit)
+        self.collection_date_edit.setToolTip("点击右侧按钮打开日历，选择本批数据的实际录制日期")
+        layout.addRow("采集日期*:", self.collection_date_edit)
 
         self.device_id_edit = QLineEdit()
-        self.device_id_edit.setPlaceholderText("设备序列号或组ID")
-        layout.addRow("设备组ID:", self.device_id_edit)
+        self.device_id_edit.setPlaceholderText("硬盘编号、设备序列号或组 ID")
+        layout.addRow("硬盘 / 设备组:", self.device_id_edit)
 
         # 备注
         self.notes_edit = QPlainTextEdit()
         self.notes_edit.setPlaceholderText("批次备注信息...")
         self.notes_edit.setMaximumHeight(80)
         layout.addRow("备注:", self.notes_edit)
+
+    def _on_store_changed(self, _index: int = -1) -> None:
+        """根据商铺选择刷新可用工位。"""
+        store_name = self.store_name_combo.currentData() or ""
+        previous_station = self.location_code_combo.currentData() or ""
+        self.location_code_combo.clear()
+
+        stations = next(
+            (
+                workstation_names
+                for preset_store, workstation_names in STORE_WORKSTATION_PRESETS
+                if preset_store == store_name
+            ),
+            (),
+        )
+        if not store_name:
+            self.location_code_combo.addItem("请先选择商铺…", "")
+            self.location_code_combo.setEnabled(False)
+            return
+
+        self.location_code_combo.addItem("请选择工位…", "")
+        for station_name in stations:
+            self.location_code_combo.addItem(station_name, station_name)
+        self.location_code_combo.setEnabled(True)
+
+        previous_index = self.location_code_combo.findData(previous_station)
+        if previous_index >= 0:
+            self.location_code_combo.setCurrentIndex(previous_index)
+
+    @staticmethod
+    def _select_or_add_combo_value(combo: QComboBox, value: str) -> None:
+        """选择已有值；旧配置中的非预设值仍可继续加载。"""
+        if not value:
+            combo.setCurrentIndex(0)
+            return
+        index = combo.findData(value)
+        if index < 0:
+            combo.addItem(f"{value}（已加载配置）", value)
+            index = combo.count() - 1
+        combo.setCurrentIndex(index)
 
     def _build_naming_tab(self, tab: QWidget) -> None:
         """构建命名规则标签页"""
@@ -187,6 +238,10 @@ class BatchConfigDialog(QDialog):
         self.max_depth_spin.setValue(5000)
         self.max_depth_spin.setSuffix(" mm")
         layout.addRow("最大深度:", self.max_depth_spin)
+
+        self.overlay_check = QCheckBox("使用 Orbbec AlignFilter 对齐到 RGB 并生成叠加视频")
+        self.overlay_check.setChecked(True)
+        layout.addRow("空间对齐:", self.overlay_check)
 
     def _load_naming_templates(self) -> None:
         """加载命名模板"""
@@ -315,8 +370,8 @@ class BatchConfigDialog(QDialog):
         """获取当前配置"""
         # 元数据
         metadata = BatchMetadata(
-            store_name=self.store_name_edit.text().strip(),
-            location_code=self.location_code_edit.text().strip(),
+            store_name=self.store_name_combo.currentData() or "",
+            location_code=self.location_code_combo.currentData() or "",
             operator=self.operator_edit.text().strip(),
             operator_id=self.operator_id_edit.text().strip(),
             collection_date=self.collection_date_edit.date().toString("yyyy-MM-dd"),
@@ -333,6 +388,7 @@ class BatchConfigDialog(QDialog):
             max_match_delta_ms=float(self.delta_spin.value()),
             min_depth_mm=float(self.min_depth_spin.value()),
             max_depth_mm=float(self.max_depth_spin.value()),
+            write_rgb_depth_overlay=self.overlay_check.isChecked(),
         )
 
         # 创建配置
@@ -349,12 +405,15 @@ class BatchConfigDialog(QDialog):
         self.config = config
 
         # 元数据
-        self.store_name_edit.setText(config.metadata.store_name)
-        self.location_code_edit.setText(config.metadata.location_code)
+        self._select_or_add_combo_value(self.store_name_combo, config.metadata.store_name)
+        self._on_store_changed()
+        self._select_or_add_combo_value(
+            self.location_code_combo,
+            config.metadata.location_code,
+        )
         self.operator_edit.setText(config.metadata.operator)
         self.operator_id_edit.setText(config.metadata.operator_id)
         if config.metadata.collection_date:
-            from PyQt6.QtCore import QDate
             date = QDate.fromString(config.metadata.collection_date, "yyyy-MM-dd")
             if date.isValid():
                 self.collection_date_edit.setDate(date)
@@ -370,6 +429,9 @@ class BatchConfigDialog(QDialog):
             self.delta_spin.setValue(int(config.extraction_options.max_match_delta_ms))
             self.min_depth_spin.setValue(int(config.extraction_options.min_depth_mm))
             self.max_depth_spin.setValue(int(config.extraction_options.max_depth_mm))
+            self.overlay_check.setChecked(
+                config.extraction_options.write_rgb_depth_overlay
+            )
 
     def _on_ok(self) -> None:
         """确定按钮事件"""

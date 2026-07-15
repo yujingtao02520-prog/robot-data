@@ -12,6 +12,16 @@ from pathlib import Path
 from typing import Any
 
 
+# GUI 中可直接选择的已录制场景。顺序与现场数据登记表保持一致。
+STORE_WORKSTATION_PRESETS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("湖嗦", ("配菜工位", "出餐工位")),
+    ("船歌饺子", ("包饺子工位",)),
+    ("还湘", ("配菜工位",)),
+    ("霸王茶姬", ("切水果",)),
+    ("茶百道", ("切水果煮茶",)),
+)
+
+
 @dataclass
 class BatchMetadata:
     """批次元数据
@@ -39,8 +49,12 @@ class BatchMetadata:
         """验证元数据，返回错误列表"""
         errors = []
         if not self.store_name:
-            errors.append("门店名称不能为空")
-        if self.collection_date:
+            errors.append("商铺名称不能为空")
+        if not self.location_code:
+            errors.append("工位 / 位置不能为空")
+        if not self.collection_date:
+            errors.append("采集日期不能为空")
+        else:
             try:
                 datetime.strptime(self.collection_date, "%Y-%m-%d")
             except ValueError:
@@ -78,6 +92,7 @@ class ExtractionOptions:
     """
     write_rgb_video: bool = True
     write_depth_preview: bool = True
+    write_rgb_depth_overlay: bool = True
     depth_chunk_frames: int = 120
     min_depth_mm: float = 20.0
     max_depth_mm: float = 5000.0
@@ -117,9 +132,16 @@ class BatchConfig:
         if not self.created_at:
             self.created_at = datetime.now().isoformat()
         if not self.batch_id:
-            # 自动生成 batch_id
-            if self.metadata.store_name and self.metadata.collection_date:
-                self.batch_id = f"{self.metadata.store_name}_{self.metadata.collection_date}"
+            # 工位参与批次 ID，避免同一门店、同一天的不同工位被合并。
+            if (
+                self.metadata.store_name
+                and self.metadata.location_code
+                and self.metadata.collection_date
+            ):
+                self.batch_id = (
+                    f"{self.metadata.store_name}_{self.metadata.location_code}_"
+                    f"{self.metadata.collection_date}"
+                )
             else:
                 self.batch_id = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 

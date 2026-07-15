@@ -34,9 +34,10 @@
 | RGB 视频导出 (`rgb.mp4`) | ✅ | 1920×1080 |
 | 原始 Depth 无损分块 (`depth/*.npz`) | ✅ | 640×576 `uint16`，逐帧 `depth_scale` |
 | Depth 伪彩预览 (`depth_preview.mp4`) | ✅ | JET colormap，范围 20–5000 mm |
+| RGB+Aligned Depth 叠加 (`rgb_depth_overlay.mp4`) | ✅ | SDK AlignFilter D2C，输出 1920×1080 |
 | 逐帧时间匹配表 (`rgb_depth_matches.csv`) | ✅ | 12 列，含双方时间戳与 `delta_us` |
-| 完整 manifest 与质量统计 (`manifest.json`) | ✅ | 含 `match_delta_us` 的 median/p95/p99/max |
-| 标定完整性检查 | ⚠️ | 当前标定 `incomplete`（Depth→Color 旋转矩阵缺失） |
+| 完整 manifest 与质量统计 (`manifest.json`) | ✅ | 含时间匹配、标定与空间对齐状态 |
+| Bag/SDK 标定提取 | ✅ | 写回完整内参、畸变及 Depth→Color R/T |
 | IMU (Accel/Gyro) 导出 | ❌ | 未实现 |
 | 多 Bag 连续时间轴拼接 | ❌ | 未实现 |
 | Robot / Glove 接入 | ❌ | 未实现 |
@@ -89,14 +90,15 @@ program/
 ├── naming_engine.py         # 文件名解析与输出名生成（模板 + 自定义正则）
 ├── data_analysis/           # 已解析数据的加载、解析、统计（后端）
 │   ├── manifest_parser.py   #   manifest.json → BagManifest 数据模型
-│   ├── data_loader.py       #   三级缓存加载器（manifest / CSV 元数据 / CSV 数据）
+│   ├── data_loader.py       #   缓存加载器 + manifest 标签安全写回
 │   └── statistics.py        #   批次汇总统计
 └── gui/
     ├── main_window.py       # 主窗口（QTabWidget：数据解析 / 数据查看）
     ├── batch_config_dialog.py  # 批次配置对话框（元数据 / 命名 / 提取选项三标签）
     └── data_viewer/         # 数据查看器
         ├── batch_tree_widget.py  # 批次 → bag 树
-        └── viewer_page.py        # 工具栏 + 树 + 详情面板 + 汇总统计
+        ├── tag_editor_dialog.py  # 已解析数据标签编辑与批量应用
+        └── viewer_page.py        # 工具栏 + 树 + RGB-D 预览 + 详情/标签
 ```
 
 | 模块 | 职责 | 关键导出 |
@@ -137,15 +139,16 @@ program/
 - 逐帧 `depth_scale`（mm/单位）写入 CSV，真实值恒为 1.0 mm；
 - Depth 预览视频仅是可再生的派生产物，不可代替 raw Depth。
 
-### 6.4 标定完整性检查（`inspect_intrinsics`）
+### 6.4 Bag/SDK 标定提取与空间对齐
 
-读取与 bag 同名的 `*_intrinsics.json`，检查：
+侧车 `*_intrinsics.json` 仍作为录制元数据输入；Pipeline 启动并取得首个有效
+FrameSet 后，提取器调用 `Pipeline.get_camera_param()`，将 RGB/Depth 内参、
+畸变和 Depth→Color 外参 R/T 原子写入输出 `camera_intrinsics.json`。
 
-- RGB 内参矩阵 `camera_matrix`；
-- Depth 内参矩阵 `camera_matrix`；
-- Depth→Color 外参：`rotation_row_major`（长度须为 9 或 3）与 `translation_mm`（长度须为 3）。
-
-任一缺失则 `status="incomplete"` 并附 `warnings`。**当前样例即 incomplete（旋转矩阵缺失）**——这意味着 Depth 无法可靠投影到 RGB 像素，空间对齐结果只能标记为 `calibration_incomplete`，不能当作正式 aligned Depth（见 PLAN §11.4）。
+启用叠加预览时，原始 Depth 继续无损保存，同时使用
+`AlignFilter(OBStreamType.COLOR_STREAM)` 将 Depth 投影到 RGB 坐标系，
+并输出 `rgb_depth_overlay.mp4`。manifest 的 `calibration.status` 与
+`spatial_alignment.status` 分别记录标定和空间对齐结果。
 
 ### 6.5 manifest 与失败语义
 
@@ -158,16 +161,22 @@ program/
 ### 7.1 输出目录布局
 
 ```text
-<output_root>/<bag_stem>/
+<output_root>/<store>_<station>/<date>/<bag_stem>/
 ├── manifest.json              # 结构化结果与质量统计
 ├── rgb_depth_matches.csv      # 逐帧匹配表
 ├── rgb.mp4                    # RGB 视频（可关）
-├── depth_preview.mp4          # Depth 伪彩预览（可关）
-├── camera_intrinsics.json     # 标定副本
+├── depth_preview.mp4          # 原始 Depth 伪彩预览（可关）
+├── rgb_depth_overlay.mp4      # 对齐到 RGB 的半透明叠加预览（可关）
+├── camera_intrinsics.json     # 从 Bag/SDK 补全的完整标定
 └── depth/
     ├── depth_00000.npz        # raw uint16 + frame_index + timestamp_us
     └── ...
 ```
+
+例如批次配置为“茶百道 / 切水果煮茶 / 2026-07-10”时，样例输出到
+`out put/茶百道_切水果煮茶/2026-07-10/camera_1_rgb_depth_001/`。
+第一层是商铺与工位，第二层是日期，第三层保持原始 Bag 文件名；没有批次配置
+时兼容旧规则，直接输出为 `<output_root>/<bag_stem>/`。查看器可读取两种布局。
 
 ### 7.2 `rgb_depth_matches.csv`（12 列）
 
@@ -186,7 +195,7 @@ program/
 
 顶层字段：`schema, status, input_bag, output_dir, duration_ms, elapsed_seconds, matched_frames, rejected_framesets, rgb_size, depth_size, depth_chunks, depth_scale_mm_min/max, match_delta_us{median,p95,p99,max,exceeded_count}, outputs, options, calibration, batch_info?`。
 
-`batch_info`（可选）：`batch_id` + `metadata_tags{store_name, location_code, operator, collection_date, device_group_id}`，由 `BatchConfig` 在解析时注入。
+`batch_info`（可选）：`batch_id` + `metadata_tags{store_name, location_code, operator, operator_id, collection_date, device_group_id, notes}`，由 `BatchConfig` 在解析时注入，也可在数据查看页安全修订。
 
 ## 8. 运行方式
 
@@ -199,8 +208,8 @@ python -m program gui
 
 主窗口两个标签页：
 
-- **数据解析**：选 bag/文件夹 → 批次配置（元数据 / 命名规则 / 提取选项）→ 开始解析；解析在 `QThread` 中运行，支持取消与进度；
-- **数据查看**：选择已解析输出目录 → 批次→bag 树 → 选中 bag 显示 manifest 详情与匹配误差统计，底部显示全局汇总。
+- **数据解析**：选 bag/文件夹 → 联动选择商铺和工位，并用日历选择采集日期 → 开始解析；支持 SDK 原生暂停/继续、停止任务、成功 Bag 自动移出待处理清单，以及已有成功结果自动跳过；
+- **数据查看**：选择已解析输出目录 → 批次→bag 树 → RGB/Depth 回放与 manifest 详情；可修改单个 Bag 或整批标签，保存前自动备份 manifest。
 
 ### CLI
 
@@ -215,12 +224,12 @@ python -m program extract folder/*.bag --output "out put"
 python -m program extract INPUT.bag --output "intermediate/smoke" --max-frames 60
 ```
 
-CLI 参数：`--depth-chunk-frames`、`--max-match-delta-ms`、`--max-frames`、`--no-rgb-video`、`--no-depth-preview`。
+CLI 参数：`--depth-chunk-frames`、`--max-match-delta-ms`、`--max-frames`、`--no-rgb-video`、`--no-depth-preview`、`--no-rgb-depth-overlay`。
 
 ## 9. 当前状态与已知问题
 
 1. **`camera_1_rgb_depth_006` 解析失败**：`status=failed`，无帧数、无视频、无 depth 目录。需要排查（bag 损坏？SDK 回放错误？）并补跑。
-2. **标定 `incomplete`**：Depth→Color 旋转矩阵缺失，无法做可靠的 Depth→RGB 空间投影。需从 bag/SDK 重新读取完整外参。
+2. **历史输出标定 `incomplete`**：旧结果仍缺少旋转矩阵；需用当前版本重新提取，才能得到完整 R/T 和叠加预览。
 3. **测试覆盖薄弱**：`tests/test_extractor.py` 仅测 `output_directory_for_bag` 与默认 options 的基本断言，未覆盖匹配、时间戳单调性、Depth 解码、manifest 解析等关键路径。
 4. **实际 ~24 FPS 而非名义 30**：需在评估中明确采样率，固定 FPS 视频不能代表真实时间关系。
 5. **`program/gui/main_window.py.orig`**：编辑器合并残留（未追踪、已被 ignore），无害但可清理。
