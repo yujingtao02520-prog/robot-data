@@ -1,12 +1,23 @@
 from __future__ import annotations
 
 import csv
+from collections import deque
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    wait,
+)
 from copy import deepcopy
 import json
+import multiprocessing
 import re
+import subprocess
 import threading
 import time
-from dataclasses import asdict, dataclass
+import zipfile
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING, Iterable
 
@@ -21,13 +32,18 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ExtractOptions:
+    write_rgb_images: bool = True
     write_rgb_video: bool = True
-    write_depth_preview: bool = True
-    write_rgb_depth_overlay: bool = True
-    write_color_to_depth: bool = False
-    depth_chunk_frames: int = 120
-    min_depth_mm: float = 20.0
-    max_depth_mm: float = 5000.0
+    depth_chunk_frames: int = 30
+    npz_compression_level: int = 1
+    npz_workers: int = 2
+    npz_max_pending_chunks: int = 4
+    playback_rate: float = 2.0
+    bag_workers: int = 2
+    video_width: int = 1920
+    video_height: int = 1080
+    video_encoder: str = "h264_nvenc"
+    video_preset: str = "p1"
     default_fps: float = 30.0
     max_match_delta_ms: float = 50.0
     max_frames: int | None = None
@@ -200,8 +216,6 @@ def _load_runtime() -> tuple[Any, Any, dict[str, Any]]:
     from pyorbbecsdk import (
         AlignFilter,
         Config,
-        FormatConvertFilter,
-        OBConvertFormat,
         OBFormat,
         OBFrameAggregateOutputMode,
         OBPlaybackStatus,
@@ -214,8 +228,6 @@ def _load_runtime() -> tuple[Any, Any, dict[str, Any]]:
     return cv2, np, {
         "AlignFilter": AlignFilter,
         "Config": Config,
-        "FormatConvertFilter": FormatConvertFilter,
-        "OBConvertFormat": OBConvertFormat,
         "OBFormat": OBFormat,
         "OBFrameAggregateOutputMode": OBFrameAggregateOutputMode,
         "OBPlaybackStatus": OBPlaybackStatus,
@@ -245,33 +257,6 @@ def _color_to_bgr(frame: Any, cv2: Any, np: Any, ob_format: Any) -> Any | None:
     if frame_format == ob_format.NV21:
         return cv2.cvtColor(data.reshape((height * 3 // 2, width)), cv2.COLOR_YUV2BGR_NV21)
     return None
-
-
-def _prepare_color_to_depth_frames(
-    frames: Any,
-    color: Any,
-    sdk: dict[str, Any],
-    format_converter: Any,
-) -> tuple[Any, str | None]:
-    """让 SDK C2D AlignFilter 能处理 Bag 中的压缩彩色帧。
-
-    当前 SDK 不能直接对 MJPG 执行 C2D。FormatConvertFilter 会保留帧的
-    profile/时间戳/标定关系，并将解压后的 RGB 帧替换进原 FrameSet，随后仍由
-    AlignFilter(DEPTH_STREAM) 完成空间配准。
-    """
-    if color.get_format() != sdk["OBFormat"].MJPG:
-        return frames, None
-    format_converter.set_format_convert_format(
-        sdk["OBConvertFormat"].MJPG_TO_RGB888
-    )
-    converted = format_converter.process(color)
-    if converted is None:
-        raise RuntimeError("无法将 MJPG 彩色帧转换为 RGB，C2D 对齐无法继续")
-    frames.push_frame(converted)
-    replaced = frames.get_color_frame()
-    if replaced is None or replaced.get_format() != sdk["OBFormat"].RGB:
-        raise RuntimeError("SDK FrameSet 未接受转换后的 RGB 帧，C2D 对齐无法继续")
-    return frames, "MJPG_TO_RGB888"
 
 
 def _timestamp_us(frame: Any) -> int:
@@ -342,31 +327,341 @@ def _depth_colormap(
     return preview, valid
 
 
-def _write_depth_chunk(
+def _coerce_options(options: Any | None) -> ExtractOptions:
+    if options is None:
+        return ExtractOptions()
+    if isinstance(options, ExtractOptions):
+        return options
+    values = {
+        field.name: getattr(options, field.name)
+        for field in fields(ExtractOptions)
+        if hasattr(options, field.name)
+    }
+    return ExtractOptions(**values)
+
+
+@dataclass(frozen=True)
+class _DepthChunkResult:
+    name: str
+    frame_count: int
+    file_size_bytes: int
+    elapsed_seconds: float
+
+
+def _write_npz_member(archive: zipfile.ZipFile, name: str, array: Any) -> None:
+    from numpy.lib.format import write_array
+
+    with archive.open(name, "w", force_zip64=True) as stream:
+        write_array(stream, array, allow_pickle=False)
+
+
+def _write_depth_chunk_level(
     output_dir: Path,
     chunk_index: int,
-    frames: list[Any],
-    frame_indices: list[int],
-    timestamps_us: list[int],
+    frames: tuple[Any, ...],
+    frame_indices: tuple[int, ...],
+    rgb_timestamps_us: tuple[int, ...],
+    depth_timestamps_us: tuple[int, ...],
+    depth_scales_mm: tuple[float, ...],
+    compression_level: int,
     np: Any,
-) -> str | None:
-    if not frames:
-        return None
-    name = f"depth_{chunk_index:05d}.npz"
+) -> _DepthChunkResult:
+    name = f"aligned_depth_{chunk_index:05d}.npz"
     final_path = output_dir / name
     temp_path = output_dir / f".{name}.tmp.npz"
-    np.savez_compressed(
-        temp_path,
-        depth_raw=np.stack(frames, axis=0),
-        frame_index=np.asarray(frame_indices, dtype=np.int64),
-        timestamp_us=np.asarray(timestamps_us, dtype=np.int64),
+    started = time.perf_counter()
+    try:
+        depth_raw = np.stack(frames, axis=0)
+        arrays = (
+            ("depth_raw.npy", depth_raw),
+            ("frame_index.npy", np.asarray(frame_indices, dtype=np.int64)),
+            (
+                "rgb_timestamp_us.npy",
+                np.asarray(rgb_timestamps_us, dtype=np.int64),
+            ),
+            (
+                "depth_timestamp_us.npy",
+                np.asarray(depth_timestamps_us, dtype=np.int64),
+            ),
+            (
+                "depth_scale_mm.npy",
+                np.asarray(depth_scales_mm, dtype=np.float32),
+            ),
+        )
+        with zipfile.ZipFile(
+            temp_path,
+            "w",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=compression_level,
+            allowZip64=True,
+        ) as archive:
+            for member_name, array in arrays:
+                _write_npz_member(archive, member_name, array)
+        temp_path.replace(final_path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+    return _DepthChunkResult(
+        name=name,
+        frame_count=len(frames),
+        file_size_bytes=final_path.stat().st_size,
+        elapsed_seconds=time.perf_counter() - started,
     )
-    temp_path.replace(final_path)
-    frames.clear()
-    frame_indices.clear()
-    timestamps_us.clear()
-    return name
 
+
+class _AsyncDepthChunkWriter:
+    def __init__(
+        self,
+        output_dir: Path,
+        *,
+        compression_level: int,
+        workers: int,
+        max_pending_chunks: int,
+        np: Any,
+    ) -> None:
+        self.output_dir = output_dir
+        self.compression_level = compression_level
+        self.max_pending_chunks = max(max_pending_chunks, workers)
+        self.np = np
+        self.executor = ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="aligned-depth-npz",
+        )
+        self.pending: deque[tuple[int, Future[_DepthChunkResult]]] = deque()
+        self.completed: dict[int, _DepthChunkResult] = {}
+        self.backpressure_count = 0
+
+    def _collect_one(self) -> None:
+        chunk_index, future = self.pending.popleft()
+        self.completed[chunk_index] = future.result()
+
+    def submit(
+        self,
+        chunk_index: int,
+        frames: list[Any],
+        frame_indices: list[int],
+        rgb_timestamps_us: list[int],
+        depth_timestamps_us: list[int],
+        depth_scales_mm: list[float],
+        *,
+        pause_playback: Callable[[], None] | None = None,
+        resume_playback: Callable[[], None] | None = None,
+    ) -> None:
+        if not frames:
+            return
+        while self.pending and self.pending[0][1].done():
+            self._collect_one()
+        if len(self.pending) >= self.max_pending_chunks:
+            self.backpressure_count += 1
+            if pause_playback is not None:
+                pause_playback()
+            try:
+                self._collect_one()
+            finally:
+                if resume_playback is not None:
+                    resume_playback()
+        future = self.executor.submit(
+            _write_depth_chunk_level,
+            self.output_dir,
+            chunk_index,
+            tuple(frames),
+            tuple(frame_indices),
+            tuple(rgb_timestamps_us),
+            tuple(depth_timestamps_us),
+            tuple(depth_scales_mm),
+            self.compression_level,
+            self.np,
+        )
+        self.pending.append((chunk_index, future))
+
+    def finish(self) -> list[_DepthChunkResult]:
+        try:
+            while self.pending:
+                self._collect_one()
+        finally:
+            self.executor.shutdown(wait=True, cancel_futures=False)
+        return [self.completed[index] for index in sorted(self.completed)]
+
+    def abort(self) -> None:
+        self.executor.shutdown(wait=True, cancel_futures=True)
+
+
+def _write_color_jpeg(
+    frame: Any,
+    path: Path,
+    *,
+    cv2: Any,
+    np: Any,
+    ob_format: Any,
+) -> str:
+    frame_format = frame.get_format()
+    if frame_format == ob_format.MJPG:
+        payload = bytes(frame.get_data())
+        if not payload.startswith(b"\xff\xd8") or not payload.endswith(b"\xff\xd9"):
+            raise RuntimeError("MJPG 彩色帧不是完整 JPEG 数据")
+        mode = "mjpg_passthrough"
+    else:
+        bgr = _color_to_bgr(frame, cv2, np, ob_format)
+        if bgr is None:
+            raise RuntimeError(f"无法解码对齐后的 RGB 帧：{frame_format}")
+        ok, encoded = cv2.imencode(
+            ".jpg",
+            _even(bgr),
+            [cv2.IMWRITE_JPEG_QUALITY, 95],
+        )
+        if not ok:
+            raise RuntimeError("无法编码对齐后的 RGB JPEG")
+        payload = encoded.tobytes()
+        mode = "jpeg_q95_fallback"
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_bytes(payload)
+    temporary.replace(path)
+    return mode
+
+
+def _sequence_integrity(values: list[int | None], np: Any) -> dict[str, Any]:
+    missing_number_count = sum(value is None for value in values)
+    numeric = [int(value) for value in values if value is not None]
+    if len(numeric) < 2:
+        return {
+            "observed_count": len(numeric),
+            "missing_number_count": missing_number_count,
+            "gap_event_count": 0,
+            "estimated_missing_frames": 0,
+            "duplicate_or_regression_count": 0,
+        }
+    deltas = np.diff(np.asarray(numeric, dtype=np.int64))
+    positive_gaps = deltas[deltas > 1]
+    return {
+        "observed_count": len(numeric),
+        "missing_number_count": missing_number_count,
+        "first": numeric[0],
+        "last": numeric[-1],
+        "gap_event_count": int(np.count_nonzero(deltas > 1)),
+        "estimated_missing_frames": int(np.sum(positive_gaps - 1)),
+        "duplicate_or_regression_count": int(np.count_nonzero(deltas <= 0)),
+    }
+
+
+def _timestamp_integrity(values: list[int], np: Any) -> dict[str, Any]:
+    if len(values) < 2:
+        return {
+            "count": len(values),
+            "non_monotonic_count": 0,
+            "span_us": 0,
+            "median_interval_us": None,
+            "p99_interval_us": None,
+            "large_gap_count": 0,
+        }
+    array = np.asarray(values, dtype=np.int64)
+    deltas = np.diff(array)
+    positive = deltas[deltas > 0]
+    median = float(np.median(positive)) if positive.size else None
+    large_gap_count = (
+        int(np.count_nonzero(positive > median * 1.5))
+        if median is not None
+        else 0
+    )
+    return {
+        "count": len(values),
+        "first_us": int(array[0]),
+        "last_us": int(array[-1]),
+        "span_us": int(array[-1] - array[0]),
+        "non_monotonic_count": int(np.count_nonzero(deltas <= 0)),
+        "median_interval_us": median,
+        "p99_interval_us": (
+            float(np.percentile(positive, 99)) if positive.size else None
+        ),
+        "large_gap_count": large_gap_count,
+    }
+
+
+def _write_rgb_video(
+    rgb_dir: Path,
+    output_path: Path,
+    *,
+    frame_count: int,
+    width: int,
+    height: int,
+    fps: float,
+    encoder: str,
+    preset: str,
+) -> dict[str, Any]:
+    if frame_count <= 0:
+        raise ValueError("RGB 视频至少需要一帧")
+    first_frame = rgb_dir / "frame_000000.jpg"
+    last_frame = rgb_dir / f"frame_{frame_count - 1:06d}.jpg"
+    if not first_frame.is_file() or not last_frame.is_file():
+        raise RuntimeError("RGB JPEG 序列不完整，无法生成视频")
+
+    target_width = max(2, int(width) - int(width) % 2)
+    target_height = max(2, int(height) - int(height) % 2)
+    temp_path = output_path.with_name(f".{output_path.stem}.tmp.mp4")
+    input_pattern = rgb_dir / "frame_%06d.jpg"
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-framerate",
+        f"{fps:.6f}",
+        "-start_number",
+        "0",
+        "-i",
+        str(input_pattern),
+        "-frames:v",
+        str(frame_count),
+        "-an",
+        "-c:v",
+        encoder,
+    ]
+    if encoder.endswith("_nvenc"):
+        command.extend(["-preset", preset, "-rc", "vbr", "-cq", "23", "-b:v", "0"])
+    elif encoder == "libx264":
+        command.extend(["-preset", "ultrafast", "-crf", "23"])
+    command.extend(
+        [
+            "-vf",
+            (
+                f"scale={target_width}:{target_height}:"
+                "flags=lanczos,format=yuv420p"
+            ),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-y",
+            str(temp_path),
+        ]
+    )
+
+    started = time.perf_counter()
+    result = subprocess.run(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0:
+        temp_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"FFmpeg {encoder} 编码失败（exit={result.returncode}）："
+            f"{result.stderr.strip()}"
+        )
+    temp_path.replace(output_path)
+    return {
+        "path": output_path.name,
+        "content": "rgb",
+        "source": "rgb_jpeg_sequence",
+        "encoder": encoder,
+        "preset": preset,
+        "width": target_width,
+        "height": target_height,
+        "fps": fps,
+        "frame_count": frame_count,
+        "elapsed_seconds": round(time.perf_counter() - started, 3),
+        "file_size_bytes": output_path.stat().st_size,
+    }
 
 def extract_bag(
     bag_path: Path,
@@ -375,24 +670,54 @@ def extract_bag(
     batch_config: BatchConfig | None = None,
     *,
     progress: ProgressCallback | None = None,
-    cancel_event: threading.Event | None = None,
-    pause_event: threading.Event | None = None,
+    cancel_event: Any | None = None,
+    pause_event: Any | None = None,
 ) -> dict[str, Any]:
-    options = options or ExtractOptions()
+    options = _coerce_options(options)
     bag_path = bag_path.expanduser().resolve()
     output_root = output_root.expanduser().resolve()
     if not bag_path.is_file() or bag_path.suffix.lower() != ".bag":
         raise FileNotFoundError(f"Bag 文件不存在或格式不正确：{bag_path}")
     if options.depth_chunk_frames <= 0:
         raise ValueError("depth_chunk_frames 必须大于 0")
+    if not 1 <= options.npz_compression_level <= 9:
+        raise ValueError("npz_compression_level 必须在 1..9")
+    if options.npz_workers <= 0:
+        raise ValueError("npz_workers 必须大于 0")
+    if options.npz_max_pending_chunks < options.npz_workers:
+        raise ValueError("npz_max_pending_chunks 不能小于 npz_workers")
+    if options.playback_rate <= 0:
+        raise ValueError("playback_rate 必须大于 0")
+    if options.bag_workers <= 0:
+        raise ValueError("bag_workers 必须大于 0")
+    if options.video_width <= 0 or options.video_height <= 0:
+        raise ValueError("RGB 视频尺寸必须大于 0")
+    if options.write_rgb_video and not options.write_rgb_images:
+        raise ValueError("生成 RGB 视频时必须同时输出 RGB JPEG")
     if options.max_frames is not None and options.max_frames <= 0:
         raise ValueError("max_frames 必须大于 0")
 
     cv2, np, sdk = _load_runtime()
     output_dir = output_directory_for_bag(bag_path, output_root, batch_config)
+    rgb_dir = output_dir / "rgb"
     depth_dir = output_dir / "depth"
     output_dir.mkdir(parents=True, exist_ok=True)
-    depth_dir.mkdir(parents=True, exist_ok=True)
+    for directory in (rgb_dir, depth_dir):
+        if directory.exists():
+            for child in directory.iterdir():
+                if child.is_file() or child.is_symlink():
+                    child.unlink()
+        directory.mkdir(parents=True, exist_ok=True)
+    for legacy_name in (
+        "depth_preview.mp4",
+        "rgb.mp4",
+        "rgb_depth_overlay.mp4",
+        "color_to_depth_rgb.mp4",
+        "color_to_depth_depth_preview.mp4",
+        "color_to_depth_overlay.mp4",
+    ):
+        (output_dir / legacy_name).unlink(missing_ok=True)
+
     intrinsics_path = find_intrinsics_file(bag_path)
     calibration_data, calibration = inspect_intrinsics(intrinsics_path)
     calibration_output_path = output_dir / "camera_intrinsics.json"
@@ -402,43 +727,37 @@ def extract_bag(
     status_lock = threading.Lock()
     playback_status: Any | None = None
     pipeline = None
-    align_filter = None
-    color_to_depth_filter = None
-    color_to_depth_format_converter = None
-    rgb_writer = None
-    depth_writer = None
-    overlay_writer = None
-    color_to_depth_rgb_writer = None
-    color_to_depth_depth_writer = None
-    color_to_depth_overlay_writer = None
+    playback = None
     match_file = None
+    chunk_writer: _AsyncDepthChunkWriter | None = None
+    chunk_writer_finished = False
     started_at = time.time()
+    extraction_started = time.perf_counter()
+    extraction_seconds = 0.0
+    video_metadata: dict[str, Any] | None = None
+    duration_ms = 0
     frame_count = 0
     rejected_count = 0
     empty_polls = 0
-    depth_chunk_index = 0
-    depth_chunk: list[Any] = []
-    depth_chunk_frame_indices: list[int] = []
-    depth_chunk_timestamps: list[int] = []
-    depth_chunks: list[str] = []
+    chunk_index = 0
+    depth_frames: list[Any] = []
+    depth_frame_indices: list[int] = []
+    chunk_rgb_timestamps: list[int] = []
+    chunk_depth_timestamps: list[int] = []
+    chunk_depth_scales: list[float] = []
+    chunk_results: list[_DepthChunkResult] = []
     deltas_us: list[int] = []
     depth_scale_values: list[float] = []
+    color_frame_numbers: list[int | None] = []
+    depth_frame_numbers: list[int | None] = []
+    rgb_timestamps_us: list[int] = []
+    depth_timestamps_us: list[int] = []
+    rgb_write_modes: set[str] = set()
     rgb_size: tuple[int, int] | None = None
-    depth_size: tuple[int, int] | None = None
+    source_depth_size: tuple[int, int] | None = None
     aligned_depth_size: tuple[int, int] | None = None
-    color_to_depth_size: tuple[int, int] | None = None
+    source_fps = float(options.default_fps)
     calibration_extracted = False
-    spatial_alignment: dict[str, Any] = {
-        "status": "not_requested" if not options.write_rgb_depth_overlay else "pending",
-        "method": "Orbbec AlignFilter",
-        "target_stream": "color",
-    }
-    color_to_depth_alignment: dict[str, Any] = {
-        "status": "pending" if options.write_color_to_depth else "not_requested",
-        "method": "Orbbec AlignFilter",
-        "target_stream": "depth",
-    }
-    duration_ms = 0
 
     def report(message: str, fraction: float | None = None) -> None:
         if progress is not None:
@@ -449,10 +768,38 @@ def extract_bag(
         with status_lock:
             playback_status = status
 
+    def submit_depth_chunk() -> None:
+        nonlocal chunk_index
+        nonlocal depth_frames
+        nonlocal depth_frame_indices
+        nonlocal chunk_rgb_timestamps
+        nonlocal chunk_depth_timestamps
+        nonlocal chunk_depth_scales
+        if not depth_frames:
+            return
+        assert chunk_writer is not None
+        chunk_writer.submit(
+            chunk_index,
+            depth_frames,
+            depth_frame_indices,
+            chunk_rgb_timestamps,
+            chunk_depth_timestamps,
+            chunk_depth_scales,
+            pause_playback=playback.pause if playback is not None else None,
+            resume_playback=playback.resume if playback is not None else None,
+        )
+        chunk_index += 1
+        depth_frames = []
+        depth_frame_indices = []
+        chunk_rgb_timestamps = []
+        chunk_depth_timestamps = []
+        chunk_depth_scales = []
+
     manifest_path = output_dir / "manifest.json"
     matches_path = output_dir / "rgb_depth_matches.csv"
     try:
         playback = sdk["PlaybackDevice"](str(bag_path))
+        playback.set_playback_rate(float(options.playback_rate))
         duration_ms = max(0, int(playback.get_duration()))
         playback.set_playback_status_change_callback(on_status)
         pipeline = sdk["Pipeline"](playback)
@@ -465,19 +812,21 @@ def extract_bag(
         except Exception:
             pass
         pipeline.start(config)
-        if options.write_rgb_depth_overlay:
-            align_filter = sdk["AlignFilter"](sdk["OBStreamType"].COLOR_STREAM)
-        if options.write_color_to_depth:
-            color_to_depth_filter = sdk["AlignFilter"](
-                sdk["OBStreamType"].DEPTH_STREAM
-            )
-            color_to_depth_format_converter = sdk["FormatConvertFilter"]()
+        align_filter = sdk["AlignFilter"](sdk["OBStreamType"].COLOR_STREAM)
+        chunk_writer = _AsyncDepthChunkWriter(
+            depth_dir,
+            compression_level=options.npz_compression_level,
+            workers=options.npz_workers,
+            max_pending_chunks=options.npz_max_pending_chunks,
+            np=np,
+        )
 
         match_file = matches_path.open("w", encoding="utf-8", newline="")
         match_writer = csv.DictWriter(
             match_file,
             fieldnames=[
                 "frame_index",
+                "rgb_file",
                 "rgb_frame_number",
                 "depth_frame_number",
                 "rgb_timestamp_us",
@@ -492,7 +841,10 @@ def extract_bag(
             ],
         )
         match_writer.writeheader()
-        report(f"开始解析 {bag_path.name}", 0.0)
+        report(
+            f"开始 D2C 解析 {bag_path.name}（{options.playback_rate:g}×）",
+            0.0,
+        )
         if calibration["status"] != "complete":
             report("标定警告：" + "；".join(calibration["warnings"]), None)
 
@@ -506,10 +858,9 @@ def extract_bag(
                     if cancel_event is not None and cancel_event.is_set():
                         raise InterruptedError("用户停止任务")
                     time.sleep(0.05)
-                if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("用户停止任务")
                 playback.resume()
                 report(f"继续解析：{bag_path.name}", None)
+
             frames = pipeline.wait_for_frames(100)
             if frames is None:
                 with status_lock:
@@ -538,33 +889,71 @@ def extract_bag(
                         camera_param,
                         bag_path,
                     )
-                    _write_json_atomic(calibration_output_path, calibration_data)
+                    _write_json_atomic(
+                        calibration_output_path,
+                        calibration_data,
+                    )
                     calibration = _inspect_calibration_data(
                         calibration_data,
                         str(calibration_output_path),
                     )
                     calibration["method"] = "Pipeline.get_camera_param"
                     calibration_extracted = True
-                    report("已从 Bag/SDK 提取完整相机内参与 Depth-to-Color 外参", None)
+                    report(
+                        "已从 Bag/SDK 提取完整相机内参与 Depth-to-Color 外参",
+                        None,
+                    )
                 except Exception as exc:
-                    calibration_extracted = True
-                    if options.write_rgb_depth_overlay or options.write_color_to_depth:
-                        raise RuntimeError(
-                            f"无法从 Bag/SDK 提取完整相机标定：{exc}"
-                        ) from exc
-                    report(f"标定提取警告：{exc}", None)
+                    raise RuntimeError(
+                        f"D2C 需要完整相机标定，但 SDK 提取失败：{exc}"
+                    ) from exc
 
-            bgr = _color_to_bgr(color, cv2, np, sdk["OBFormat"])
-            if bgr is None:
-                rejected_count += 1
-                continue
-            bgr = _even(bgr)
-            rgb_height, rgb_width = bgr.shape[:2]
+            aligned_result = align_filter.process(frames)
+            if aligned_result is None:
+                raise RuntimeError("AlignFilter 未返回对齐 FrameSet")
+            aligned_frames = aligned_result.as_frame_set()
+            aligned_color = aligned_frames.get_color_frame()
+            aligned_depth = aligned_frames.get_depth_frame()
+            if aligned_color is None or aligned_depth is None:
+                raise RuntimeError("AlignFilter 输出缺少 Color 或 Depth 帧")
 
-            depth_raw = np.frombuffer(depth.get_data(), dtype=np.uint16).reshape(
-                (depth.get_height(), depth.get_width())
+            current_rgb_size = (
+                int(aligned_color.get_width()),
+                int(aligned_color.get_height()),
+            )
+            current_depth_size = (
+                int(aligned_depth.get_width()),
+                int(aligned_depth.get_height()),
+            )
+            if current_rgb_size != current_depth_size:
+                raise RuntimeError(
+                    "D2C AlignFilter 输出尺寸不一致："
+                    f"Color={current_rgb_size[0]}x{current_rgb_size[1]}，"
+                    f"Depth={current_depth_size[0]}x{current_depth_size[1]}"
+                )
+            if rgb_size is None:
+                rgb_size = current_rgb_size
+                aligned_depth_size = current_depth_size
+                source_depth_size = (
+                    int(depth.get_width()),
+                    int(depth.get_height()),
+                )
+                source_fps = _frame_fps(aligned_depth, options.default_fps)
+            elif rgb_size != current_rgb_size:
+                raise RuntimeError(
+                    f"RGB 输出尺寸发生变化：{rgb_size} -> {current_rgb_size}"
+                )
+
+            aligned_depth_raw = np.frombuffer(
+                aligned_depth.get_data(),
+                dtype=np.uint16,
+            ).reshape(
+                (
+                    aligned_depth.get_height(),
+                    aligned_depth.get_width(),
+                )
             ).copy()
-            depth_scale = float(depth.get_depth_scale())
+            depth_scale = float(aligned_depth.get_depth_scale())
             rgb_ts = _timestamp_us(color)
             depth_ts = _timestamp_us(depth)
             delta_us = depth_ts - rgb_ts
@@ -573,233 +962,34 @@ def extract_bag(
                 if abs(delta_us) <= options.max_match_delta_ms * 1000.0
                 else "delta_exceeded"
             )
-
-            if rgb_size is None:
-                rgb_size = (rgb_width, rgb_height)
-            if depth_size is None:
-                depth_size = (depth.get_width(), depth.get_height())
-
-            overlay = None
-            if align_filter is not None:
-                aligned_result = align_filter.process(frames)
-                if aligned_result is None:
-                    raise RuntimeError("AlignFilter 未返回对齐 FrameSet")
-                aligned_frames = aligned_result.as_frame_set()
-                aligned_color = aligned_frames.get_color_frame()
-                aligned_depth = aligned_frames.get_depth_frame()
-                if aligned_color is None or aligned_depth is None:
-                    raise RuntimeError("AlignFilter 输出缺少 Color 或 Depth 帧")
-                aligned_bgr = _color_to_bgr(aligned_color, cv2, np, sdk["OBFormat"])
-                if aligned_bgr is None:
-                    raise RuntimeError("无法解码 AlignFilter 输出的 Color 帧")
-                aligned_bgr = _even(aligned_bgr)
-                aligned_depth_raw = np.frombuffer(
-                    aligned_depth.get_data(),
-                    dtype=np.uint16,
-                ).reshape(
-                    (aligned_depth.get_height(), aligned_depth.get_width())
-                ).copy()
-                aligned_preview, aligned_valid = _depth_colormap(
-                    aligned_depth_raw,
-                    float(aligned_depth.get_depth_scale()),
-                    options.min_depth_mm,
-                    options.max_depth_mm,
-                    cv2,
-                    np,
-                )
-                if aligned_preview.shape[:2] != aligned_bgr.shape[:2]:
-                    raise RuntimeError(
-                        "AlignFilter 输出尺寸不一致："
-                        f"Color={aligned_bgr.shape[1]}x{aligned_bgr.shape[0]}，"
-                        f"Depth={aligned_preview.shape[1]}x{aligned_preview.shape[0]}"
+            rgb_frame_number = _frame_number(color)
+            depth_frame_number = _frame_number(depth)
+            rgb_name = f"frame_{frame_count:06d}.jpg"
+            if options.write_rgb_images:
+                rgb_write_modes.add(
+                    _write_color_jpeg(
+                        aligned_color,
+                        rgb_dir / rgb_name,
+                        cv2=cv2,
+                        np=np,
+                        ob_format=sdk["OBFormat"],
                     )
-                overlay_alpha = 0.45
-                blended = cv2.addWeighted(
-                    aligned_bgr,
-                    1.0 - overlay_alpha,
-                    aligned_preview,
-                    overlay_alpha,
-                    0.0,
                 )
-                overlay = aligned_bgr.copy()
-                overlay[aligned_valid] = blended[aligned_valid]
-                aligned_depth_size = (
-                    aligned_depth.get_width(),
-                    aligned_depth.get_height(),
-                )
-                spatial_alignment = {
-                    "status": "succeeded",
-                    "method": "Orbbec AlignFilter",
-                    "target_stream": "color",
-                    "aligned_depth_size": list(aligned_depth_size),
-                    "overlay_alpha": overlay_alpha,
-                }
 
-            color_to_depth_bgr = None
-            color_to_depth_preview = None
-            color_to_depth_overlay = None
-            if color_to_depth_filter is not None:
-                c2d_frames, format_conversion = _prepare_color_to_depth_frames(
-                    frames,
-                    color,
-                    sdk,
-                    color_to_depth_format_converter,
-                )
-                c2d_result = color_to_depth_filter.process(c2d_frames)
-                if c2d_result is None:
-                    raise RuntimeError("C2D AlignFilter 未返回对齐 FrameSet")
-                c2d_frameset = c2d_result.as_frame_set()
-                c2d_color = c2d_frameset.get_color_frame()
-                c2d_depth = c2d_frameset.get_depth_frame()
-                if c2d_color is None or c2d_depth is None:
-                    raise RuntimeError("C2D AlignFilter 输出缺少 Color 或 Depth 帧")
-                color_to_depth_bgr = _color_to_bgr(
-                    c2d_color,
-                    cv2,
-                    np,
-                    sdk["OBFormat"],
-                )
-                if color_to_depth_bgr is None:
-                    raise RuntimeError(
-                        f"无法解码 C2D 对齐后的 Color 帧：{c2d_color.get_format()}"
-                    )
-                color_to_depth_bgr = _even(color_to_depth_bgr)
-                c2d_depth_raw = np.frombuffer(
-                    c2d_depth.get_data(),
-                    dtype=np.uint16,
-                ).reshape(
-                    (c2d_depth.get_height(), c2d_depth.get_width())
-                ).copy()
-                color_to_depth_preview, c2d_valid = _depth_colormap(
-                    c2d_depth_raw,
-                    float(c2d_depth.get_depth_scale()),
-                    options.min_depth_mm,
-                    options.max_depth_mm,
-                    cv2,
-                    np,
-                )
-                if color_to_depth_preview.shape[:2] != color_to_depth_bgr.shape[:2]:
-                    raise RuntimeError(
-                        "C2D AlignFilter 输出尺寸不一致："
-                        f"Color={color_to_depth_bgr.shape[1]}x{color_to_depth_bgr.shape[0]}，"
-                        f"Depth={color_to_depth_preview.shape[1]}x{color_to_depth_preview.shape[0]}"
-                    )
-                c2d_alpha = 0.45
-                c2d_blended = cv2.addWeighted(
-                    color_to_depth_bgr,
-                    1.0 - c2d_alpha,
-                    color_to_depth_preview,
-                    c2d_alpha,
-                    0.0,
-                )
-                color_to_depth_overlay = color_to_depth_bgr.copy()
-                color_to_depth_overlay[c2d_valid] = c2d_blended[c2d_valid]
-                color_to_depth_size = (
-                    c2d_depth.get_width(),
-                    c2d_depth.get_height(),
-                )
-                color_to_depth_alignment = {
-                    "status": "succeeded",
-                    "method": "Orbbec AlignFilter",
-                    "target_stream": "depth",
-                    "aligned_rgb_size": list(color_to_depth_size),
-                    "aligned_depth_size": list(color_to_depth_size),
-                    "color_format_conversion": format_conversion,
-                    "overlay_alpha": c2d_alpha,
-                }
+            current_chunk_name = f"aligned_depth_{chunk_index:05d}.npz"
+            current_chunk_offset = len(depth_frames)
+            depth_frames.append(aligned_depth_raw)
+            depth_frame_indices.append(frame_count)
+            chunk_rgb_timestamps.append(rgb_ts)
+            chunk_depth_timestamps.append(depth_ts)
+            chunk_depth_scales.append(depth_scale)
 
-            if rgb_writer is None and options.write_rgb_video:
-                rgb_writer = cv2.VideoWriter(
-                    str(output_dir / "rgb.mp4"),
-                    cv2.VideoWriter_fourcc(*"mp4v"),
-                    _frame_fps(color, options.default_fps),
-                    rgb_size,
-                )
-                if not rgb_writer.isOpened():
-                    raise RuntimeError("无法创建 RGB MP4")
-            if rgb_writer is not None:
-                if rgb_size != (rgb_width, rgb_height):
-                    bgr = cv2.resize(bgr, rgb_size)
-                rgb_writer.write(bgr)
-
-            if depth_writer is None and options.write_depth_preview:
-                depth_writer = cv2.VideoWriter(
-                    str(output_dir / "depth_preview.mp4"),
-                    cv2.VideoWriter_fourcc(*"mp4v"),
-                    _frame_fps(depth, options.default_fps),
-                    depth_size,
-                )
-                if not depth_writer.isOpened():
-                    raise RuntimeError("无法创建 Depth 预览 MP4")
-            if depth_writer is not None:
-                preview, _ = _depth_colormap(
-                    depth_raw,
-                    depth_scale,
-                    options.min_depth_mm,
-                    options.max_depth_mm,
-                    cv2,
-                    np,
-                )
-                depth_writer.write(preview)
-
-            if overlay_writer is None and overlay is not None:
-                overlay_writer = cv2.VideoWriter(
-                    str(output_dir / "rgb_depth_overlay.mp4"),
-                    cv2.VideoWriter_fourcc(*"mp4v"),
-                    _frame_fps(color, options.default_fps),
-                    (overlay.shape[1], overlay.shape[0]),
-                )
-                if not overlay_writer.isOpened():
-                    raise RuntimeError("无法创建 RGB-Depth 叠加预览 MP4")
-            if overlay_writer is not None and overlay is not None:
-                overlay_writer.write(overlay)
-
-            if color_to_depth_rgb_writer is None and color_to_depth_bgr is not None:
-                color_to_depth_rgb_writer = cv2.VideoWriter(
-                    str(output_dir / "color_to_depth_rgb.mp4"),
-                    cv2.VideoWriter_fourcc(*"mp4v"),
-                    _frame_fps(depth, options.default_fps),
-                    (color_to_depth_bgr.shape[1], color_to_depth_bgr.shape[0]),
-                )
-                if not color_to_depth_rgb_writer.isOpened():
-                    raise RuntimeError("无法创建 C2D 对齐 RGB MP4")
-            if color_to_depth_rgb_writer is not None and color_to_depth_bgr is not None:
-                color_to_depth_rgb_writer.write(color_to_depth_bgr)
-
-            if color_to_depth_depth_writer is None and color_to_depth_preview is not None:
-                color_to_depth_depth_writer = cv2.VideoWriter(
-                    str(output_dir / "color_to_depth_depth_preview.mp4"),
-                    cv2.VideoWriter_fourcc(*"mp4v"),
-                    _frame_fps(depth, options.default_fps),
-                    (color_to_depth_preview.shape[1], color_to_depth_preview.shape[0]),
-                )
-                if not color_to_depth_depth_writer.isOpened():
-                    raise RuntimeError("无法创建 C2D Depth 预览 MP4")
-            if color_to_depth_depth_writer is not None and color_to_depth_preview is not None:
-                color_to_depth_depth_writer.write(color_to_depth_preview)
-
-            if color_to_depth_overlay_writer is None and color_to_depth_overlay is not None:
-                color_to_depth_overlay_writer = cv2.VideoWriter(
-                    str(output_dir / "color_to_depth_overlay.mp4"),
-                    cv2.VideoWriter_fourcc(*"mp4v"),
-                    _frame_fps(depth, options.default_fps),
-                    (color_to_depth_overlay.shape[1], color_to_depth_overlay.shape[0]),
-                )
-                if not color_to_depth_overlay_writer.isOpened():
-                    raise RuntimeError("无法创建 C2D RGB-Depth 叠加 MP4")
-            if color_to_depth_overlay_writer is not None and color_to_depth_overlay is not None:
-                color_to_depth_overlay_writer.write(color_to_depth_overlay)
-
-            chunk_name = f"depth_{depth_chunk_index:05d}.npz"
-            chunk_offset = len(depth_chunk)
-            depth_chunk.append(depth_raw)
-            depth_chunk_frame_indices.append(frame_count)
-            depth_chunk_timestamps.append(depth_ts)
             match_writer.writerow(
                 {
                     "frame_index": frame_count,
-                    "rgb_frame_number": _frame_number(color),
-                    "depth_frame_number": _frame_number(depth),
+                    "rgb_file": f"rgb/{rgb_name}" if options.write_rgb_images else "",
+                    "rgb_frame_number": rgb_frame_number,
+                    "depth_frame_number": depth_frame_number,
                     "rgb_timestamp_us": rgb_ts,
                     "depth_timestamp_us": depth_ts,
                     "delta_us": delta_us,
@@ -807,26 +997,21 @@ def extract_bag(
                     "depth_system_timestamp_us": _system_timestamp_us(depth),
                     "depth_scale_mm": depth_scale,
                     "match_status": match_status,
-                    "depth_chunk": chunk_name,
-                    "depth_chunk_offset": chunk_offset,
+                    "depth_chunk": current_chunk_name,
+                    "depth_chunk_offset": current_chunk_offset,
                 }
             )
+
             deltas_us.append(delta_us)
             depth_scale_values.append(depth_scale)
+            color_frame_numbers.append(rgb_frame_number)
+            depth_frame_numbers.append(depth_frame_number)
+            rgb_timestamps_us.append(rgb_ts)
+            depth_timestamps_us.append(depth_ts)
             frame_count += 1
 
-            if len(depth_chunk) >= options.depth_chunk_frames:
-                written = _write_depth_chunk(
-                    depth_dir,
-                    depth_chunk_index,
-                    depth_chunk,
-                    depth_chunk_frame_indices,
-                    depth_chunk_timestamps,
-                    np,
-                )
-                if written:
-                    depth_chunks.append(written)
-                depth_chunk_index += 1
+            if len(depth_frames) >= options.depth_chunk_frames:
+                submit_depth_chunk()
 
             if options.max_frames is not None and frame_count >= options.max_frames:
                 report(f"已达到调试帧数上限：{options.max_frames}", None)
@@ -837,62 +1022,89 @@ def extract_bag(
                     position_ms = max(0, int(playback.get_position()))
                 except Exception:
                     position_ms = 0
-                fraction = min(1.0, position_ms / duration_ms) if duration_ms else None
-                report(f"{bag_path.name}: {frame_count} 对 RGB-D 帧", fraction)
+                fraction = (
+                    min(1.0, position_ms / duration_ms)
+                    if duration_ms
+                    else None
+                )
+                report(
+                    f"{bag_path.name}: {frame_count} 对 D2C RGB-D 帧",
+                    fraction,
+                )
 
-        written = _write_depth_chunk(
-            depth_dir,
-            depth_chunk_index,
-            depth_chunk,
-            depth_chunk_frame_indices,
-            depth_chunk_timestamps,
-            np,
-        )
-        if written:
-            depth_chunks.append(written)
-    except Exception as exc:
-        failure = {
-            "schema": "robot_data.rgbd_extract.v1",
-            "status": "cancelled" if isinstance(exc, InterruptedError) else "failed",
-            "input_bag": str(bag_path),
-            "output_dir": str(output_dir),
-            "error": str(exc),
-            "frames_written": frame_count,
-            "options": asdict(options),
-            "calibration": calibration,
-            "spatial_alignment": spatial_alignment,
-            "color_to_depth_alignment": color_to_depth_alignment,
-        }
-        manifest_path.write_text(json.dumps(failure, ensure_ascii=False, indent=2), encoding="utf-8")
-        raise
-    finally:
+        submit_depth_chunk()
+        if pipeline is not None:
+            pipeline.stop()
+            pipeline = None
+        extraction_seconds = time.perf_counter() - extraction_started
+        chunk_results = chunk_writer.finish()
+        chunk_writer_finished = True
         if match_file is not None:
             match_file.close()
-        if rgb_writer is not None:
-            rgb_writer.release()
-        if depth_writer is not None:
-            depth_writer.release()
-        if overlay_writer is not None:
-            overlay_writer.release()
-        if color_to_depth_rgb_writer is not None:
-            color_to_depth_rgb_writer.release()
-        if color_to_depth_depth_writer is not None:
-            color_to_depth_depth_writer.release()
-        if color_to_depth_overlay_writer is not None:
-            color_to_depth_overlay_writer.release()
+            match_file = None
+
+        if frame_count == 0:
+            raise RuntimeError("没有提取到匹配的 D2C RGB-D 帧")
+
+        if options.write_rgb_video:
+            report("正在使用 NVENC 生成独立 RGB 视频", None)
+            video_metadata = _write_rgb_video(
+                rgb_dir,
+                output_dir / "rgb.mp4",
+                frame_count=frame_count,
+                width=options.video_width,
+                height=options.video_height,
+                fps=source_fps,
+                encoder=options.video_encoder,
+                preset=options.video_preset,
+            )
+    except Exception as exc:
         if pipeline is not None:
             try:
                 pipeline.stop()
             except Exception:
                 pass
-
-    if frame_count == 0:
-        raise RuntimeError("没有提取到匹配的 RGB-D 帧")
+            pipeline = None
+        if match_file is not None:
+            match_file.close()
+            match_file = None
+        if chunk_writer is not None and not chunk_writer_finished:
+            try:
+                chunk_writer.abort()
+            except Exception:
+                pass
+        failure = {
+            "schema": "robot_data.rgbd_extract.v2",
+            "status": (
+                "cancelled"
+                if isinstance(exc, InterruptedError)
+                else "failed"
+            ),
+            "input_bag": str(bag_path),
+            "output_dir": str(output_dir),
+            "elapsed_seconds": round(time.time() - started_at, 3),
+            "matched_frames": frame_count,
+            "error": str(exc),
+            "options": asdict(options),
+        }
+        _write_json_atomic(manifest_path, failure)
+        raise
 
     delta_array = np.asarray(deltas_us, dtype=np.int64)
     abs_delta = np.abs(delta_array)
+    rgb_integrity = _sequence_integrity(color_frame_numbers, np)
+    depth_integrity = _sequence_integrity(depth_frame_numbers, np)
+    rgb_time_integrity = _timestamp_integrity(rgb_timestamps_us, np)
+    depth_time_integrity = _timestamp_integrity(depth_timestamps_us, np)
+    no_detected_gaps = (
+        rgb_integrity["gap_event_count"] == 0
+        and rgb_integrity["duplicate_or_regression_count"] == 0
+        and depth_integrity["gap_event_count"] == 0
+        and depth_integrity["duplicate_or_regression_count"] == 0
+        and rgb_time_integrity["non_monotonic_count"] == 0
+        and depth_time_integrity["non_monotonic_count"] == 0
+    )
 
-    # 构建批次信息
     batch_info: dict[str, Any] = {}
     if batch_config is not None:
         batch_info = {
@@ -905,78 +1117,180 @@ def extract_bag(
                 "collection_date": batch_config.metadata.collection_date,
                 "device_group_id": batch_config.metadata.device_group_id,
                 "notes": batch_config.metadata.notes,
-            }
+            },
         }
-        # 移除空值
         batch_info["metadata_tags"] = {
-            k: v for k, v in batch_info["metadata_tags"].items() if v
+            key: value
+            for key, value in batch_info["metadata_tags"].items()
+            if value
         }
 
+    elapsed_seconds = time.time() - started_at
+    chunk_names = [result.name for result in chunk_results]
     manifest = {
-        "schema": "robot_data.rgbd_extract.v1",
+        "schema": "robot_data.rgbd_extract.v2",
         "status": "succeeded",
         "input_bag": str(bag_path),
         "output_dir": str(output_dir),
         "duration_ms": duration_ms,
-        "elapsed_seconds": round(time.time() - started_at, 3),
+        "elapsed_seconds": round(elapsed_seconds, 3),
         "matched_frames": frame_count,
         "rejected_framesets": rejected_count,
         "rgb_size": list(rgb_size) if rgb_size else None,
-        "depth_size": list(depth_size) if depth_size else None,
-        "depth_chunks": depth_chunks,
-        "depth_scale_mm_min": min(depth_scale_values) if depth_scale_values else None,
-        "depth_scale_mm_max": max(depth_scale_values) if depth_scale_values else None,
+        "source_depth_size": (
+            list(source_depth_size)
+            if source_depth_size
+            else None
+        ),
+        "aligned_depth_size": (
+            list(aligned_depth_size)
+            if aligned_depth_size
+            else None
+        ),
+        "depth_chunks": chunk_names,
+        "depth_scale_mm_min": (
+            min(depth_scale_values)
+            if depth_scale_values
+            else None
+        ),
+        "depth_scale_mm_max": (
+            max(depth_scale_values)
+            if depth_scale_values
+            else None
+        ),
         "match_delta_us": {
             "median": float(np.median(abs_delta)),
             "p95": float(np.percentile(abs_delta, 95)),
             "p99": float(np.percentile(abs_delta, 99)),
             "max": int(abs_delta.max()),
             "exceeded_count": int(
-                np.count_nonzero(abs_delta > options.max_match_delta_ms * 1000.0)
+                np.count_nonzero(
+                    abs_delta
+                    > options.max_match_delta_ms * 1000.0
+                )
             ),
+        },
+        "frame_integrity": {
+            "status": (
+                "no_detected_gaps"
+                if no_detected_gaps
+                else "gaps_or_regressions_detected"
+            ),
+            "rgb_frame_numbers": rgb_integrity,
+            "depth_frame_numbers": depth_integrity,
+            "rgb_timestamps": rgb_time_integrity,
+            "depth_timestamps": depth_time_integrity,
         },
         "outputs": {
             "matches_csv": matches_path.name,
-            "rgb_video": "rgb.mp4" if options.write_rgb_video else None,
-            "depth_preview": "depth_preview.mp4" if options.write_depth_preview else None,
-            "rgb_depth_overlay": (
-                "rgb_depth_overlay.mp4" if overlay_writer is not None else None
-            ),
-            "color_to_depth_rgb": (
-                "color_to_depth_rgb.mp4"
-                if color_to_depth_rgb_writer is not None
+            "rgb_directory": "rgb" if options.write_rgb_images else None,
+            "aligned_depth_directory": "depth",
+            "rgb_video": (
+                "rgb.mp4"
+                if video_metadata is not None
                 else None
             ),
-            "color_to_depth_depth_preview": (
-                "color_to_depth_depth_preview.mp4"
-                if color_to_depth_depth_writer is not None
-                else None
-            ),
-            "color_to_depth_overlay": (
-                "color_to_depth_overlay.mp4"
-                if color_to_depth_overlay_writer is not None
-                else None
-            ),
-            "depth_directory": "depth",
         },
+        "rgb_storage": {
+            "format": "JPEG",
+            "write_modes": sorted(rgb_write_modes),
+            "additional_loss_for_mjpg_passthrough": False,
+        },
+        "aligned_depth_storage": {
+            "format": "NPZ",
+            "array_key": "depth_raw",
+            "dtype": "uint16",
+            "coordinate_grid": "color",
+            "compression": "zip_deflate",
+            "compression_level": options.npz_compression_level,
+            "chunk_frames": options.depth_chunk_frames,
+            "worker_threads": options.npz_workers,
+            "chunks": [
+                {
+                    "name": result.name,
+                    "frame_count": result.frame_count,
+                    "file_size_bytes": result.file_size_bytes,
+                    "compression_seconds": round(
+                        result.elapsed_seconds,
+                        3,
+                    ),
+                }
+                for result in chunk_results
+            ],
+        },
+        "rgb_video": video_metadata,
         "options": asdict(options),
         "calibration": calibration,
-        "spatial_alignment": spatial_alignment,
-        "color_to_depth_alignment": color_to_depth_alignment,
-        "depth_visualization": {
-            "colormap": "TURBO",
-            "normalization": "logarithmic",
-            "min_depth_mm": options.min_depth_mm,
-            "max_depth_mm": options.max_depth_mm,
+        "spatial_alignment": {
+            "status": "succeeded",
+            "method": "Orbbec AlignFilter",
+            "target_stream": "color",
+            "aligned_rgb_size": (
+                list(rgb_size)
+                if rgb_size
+                else None
+            ),
+            "aligned_depth_size": (
+                list(aligned_depth_size)
+                if aligned_depth_size
+                else None
+            ),
+        },
+        "performance": {
+            "playback_rate": options.playback_rate,
+            "extraction_seconds": round(extraction_seconds, 3),
+            "rgb_video_seconds": (
+                video_metadata["elapsed_seconds"]
+                if video_metadata is not None
+                else 0.0
+            ),
+            "total_seconds": round(elapsed_seconds, 3),
+            "effective_frames_per_second": round(
+                frame_count / elapsed_seconds,
+                3,
+            ),
+            "npz_compression_cpu_seconds": round(
+                sum(result.elapsed_seconds for result in chunk_results),
+                3,
+            ),
+            "npz_backpressure_count": (
+                chunk_writer.backpressure_count
+                if chunk_writer is not None
+                else 0
+            ),
+            "bag_workers": options.bag_workers,
+        },
+        "visualization": {
+            "type": "rgb_video",
+            "overlay": False,
         },
     }
-
-    # 添加批次信息（如果有）
     if batch_info:
         manifest["batch_info"] = batch_info
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    report(f"完成：{bag_path.name}，共 {frame_count} 对 RGB-D 帧", 1.0)
+    _write_json_atomic(manifest_path, manifest)
+    report(
+        f"完成：{bag_path.name}，共 {frame_count} 对 D2C RGB-D 帧",
+        1.0,
+    )
     return manifest
+
+
+def _extract_bag_process(
+    bag_path: str,
+    output_root: str,
+    options: ExtractOptions,
+    batch_config: BatchConfig | None,
+    cancel_event: Any,
+    pause_event: Any,
+) -> dict[str, Any]:
+    return extract_bag(
+        Path(bag_path),
+        Path(output_root),
+        options,
+        batch_config=batch_config,
+        cancel_event=cancel_event,
+        pause_event=pause_event,
+    )
 
 
 def extract_many(
@@ -990,21 +1304,109 @@ def extract_many(
     pause_event: threading.Event | None = None,
     bag_completed: BagCompletedCallback | None = None,
 ) -> list[dict[str, Any]]:
-    results: list[dict[str, Any]] = []
-    for bag_path in bag_paths:
-        if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("用户停止任务")
-        resolved_bag = Path(bag_path)
-        manifest = extract_bag(
-            resolved_bag,
-            output_root,
-            options,
-            batch_config=batch_config,
-            progress=progress,
-            cancel_event=cancel_event,
-            pause_event=pause_event,
-        )
-        results.append(manifest)
-        if bag_completed is not None:
-            bag_completed(resolved_bag, manifest)
-    return results
+    options = _coerce_options(options)
+    bags = [Path(path) for path in bag_paths]
+    if not bags:
+        return []
+    worker_count = min(options.bag_workers, len(bags))
+
+    if worker_count == 1:
+        results: list[dict[str, Any]] = []
+        for bag_path in bags:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("用户停止任务")
+            manifest = extract_bag(
+                bag_path,
+                output_root,
+                options,
+                batch_config=batch_config,
+                progress=progress,
+                cancel_event=cancel_event,
+                pause_event=pause_event,
+            )
+            results.append(manifest)
+            if bag_completed is not None:
+                bag_completed(bag_path, manifest)
+        return results
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("用户停止任务")
+
+    context = multiprocessing.get_context("spawn")
+    ordered_results: list[dict[str, Any] | None] = [None] * len(bags)
+    completed_count = 0
+    with context.Manager() as manager:
+        shared_cancel = manager.Event()
+        shared_pause = manager.Event()
+        with ProcessPoolExecutor(
+            max_workers=worker_count,
+            mp_context=context,
+        ) as executor:
+            future_map = {
+                executor.submit(
+                    _extract_bag_process,
+                    str(bag_path),
+                    str(output_root),
+                    options,
+                    batch_config,
+                    shared_cancel,
+                    shared_pause,
+                ): (index, bag_path)
+                for index, bag_path in enumerate(bags)
+            }
+            pending = set(future_map)
+            if progress is not None:
+                progress(
+                    f"已启动 {worker_count} 个 Bag 处理进程",
+                    0.0,
+                )
+            first_error: BaseException | None = None
+            while pending:
+                if cancel_event is not None and cancel_event.is_set():
+                    shared_cancel.set()
+                if pause_event is not None and pause_event.is_set():
+                    shared_pause.set()
+                else:
+                    shared_pause.clear()
+
+                done, pending = wait(
+                    pending,
+                    timeout=0.1,
+                    return_when=FIRST_COMPLETED,
+                )
+                for future in done:
+                    index, bag_path = future_map[future]
+                    try:
+                        manifest = future.result()
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+                        shared_cancel.set()
+                    else:
+                        ordered_results[index] = manifest
+                        completed_count += 1
+                        if bag_completed is not None:
+                            bag_completed(bag_path, manifest)
+                        if progress is not None:
+                            progress(
+                                f"已完成 {completed_count}/{len(bags)}：{bag_path.name}",
+                                completed_count / len(bags),
+                            )
+                if first_error is not None:
+                    for future in pending:
+                        future.cancel()
+                    break
+
+            if first_error is not None:
+                shared_cancel.set()
+                if isinstance(first_error, InterruptedError):
+                    raise InterruptedError("用户停止任务") from first_error
+                raise RuntimeError(str(first_error)) from first_error
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("用户停止任务")
+
+    return [
+        result
+        for result in ordered_results
+        if result is not None
+    ]

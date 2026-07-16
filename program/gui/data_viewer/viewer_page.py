@@ -50,9 +50,8 @@ class DataViewerPage(QWidget):
         self._selected_batch: BatchItem | None = None
         self._selected_bag: BagItem | None = None
         self._rgb_capture = None
-        self._depth_capture = None
-        self._overlay_capture = None
-        self._color_to_depth_overlay_capture = None
+        self._video_capture = None
+        self._rgb_files: list[Path] = []
         self._frame_count = 0
         self._current_frame = 0
         self._preview_fps = 30.0
@@ -129,52 +128,30 @@ class DataViewerPage(QWidget):
 
         views = QGridLayout()
         rgb_box = QVBoxLayout()
-        rgb_title = QLabel("RGB")
+        rgb_title = QLabel("D2C RGB JPEG")
         rgb_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._rgb_view = QLabel("选择一个已解析 Bag")
         self._rgb_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._rgb_view.setMinimumSize(220, 160)
-        self._rgb_view.setStyleSheet("background:#111827;color:#94a3b8;border-radius:5px;")
+        self._rgb_view.setMinimumSize(320, 220)
+        self._rgb_view.setStyleSheet(
+            "background:#111827;color:#94a3b8;border-radius:5px;"
+        )
         rgb_box.addWidget(rgb_title)
         rgb_box.addWidget(self._rgb_view, 1)
         views.addLayout(rgb_box, 0, 0)
 
-        depth_box = QVBoxLayout()
-        depth_title = QLabel("Depth 预览")
-        depth_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._depth_view = QLabel("选择一个已解析 Bag")
-        self._depth_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._depth_view.setMinimumSize(220, 160)
-        self._depth_view.setStyleSheet("background:#111827;color:#94a3b8;border-radius:5px;")
-        depth_box.addWidget(depth_title)
-        depth_box.addWidget(self._depth_view, 1)
-        views.addLayout(depth_box, 0, 1)
-
-        overlay_box = QVBoxLayout()
-        overlay_title = QLabel("Depth→Color 叠加")
-        overlay_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._overlay_view = QLabel("选择一个已解析 Bag")
-        self._overlay_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._overlay_view.setMinimumSize(220, 160)
-        self._overlay_view.setStyleSheet(
+        video_box = QVBoxLayout()
+        video_title = QLabel("RGB NVENC 视频")
+        video_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._video_view = QLabel("选择一个已解析 Bag")
+        self._video_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._video_view.setMinimumSize(320, 220)
+        self._video_view.setStyleSheet(
             "background:#111827;color:#94a3b8;border-radius:5px;"
         )
-        overlay_box.addWidget(overlay_title)
-        overlay_box.addWidget(self._overlay_view, 1)
-        views.addLayout(overlay_box, 1, 0)
-
-        c2d_overlay_box = QVBoxLayout()
-        c2d_overlay_title = QLabel("Color→Depth 叠加")
-        c2d_overlay_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._color_to_depth_overlay_view = QLabel("选择一个已解析 Bag")
-        self._color_to_depth_overlay_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._color_to_depth_overlay_view.setMinimumSize(220, 160)
-        self._color_to_depth_overlay_view.setStyleSheet(
-            "background:#111827;color:#94a3b8;border-radius:5px;"
-        )
-        c2d_overlay_box.addWidget(c2d_overlay_title)
-        c2d_overlay_box.addWidget(self._color_to_depth_overlay_view, 1)
-        views.addLayout(c2d_overlay_box, 1, 1)
+        video_box.addWidget(video_title)
+        video_box.addWidget(self._video_view, 1)
+        views.addLayout(video_box, 0, 1)
         layout.addLayout(views, 1)
 
         controls = QHBoxLayout()
@@ -195,23 +172,24 @@ class DataViewerPage(QWidget):
         controls.addWidget(self._frame_label)
         layout.addLayout(controls)
 
-        for widget in (self._previous_button, self._play_button, self._next_button, self._frame_slider):
+        for widget in (
+            self._previous_button,
+            self._play_button,
+            self._next_button,
+            self._frame_slider,
+        ):
             widget.setEnabled(False)
         return panel
 
     def _release_preview(self) -> None:
         self._play_timer.stop()
         self._play_button.setText("播放")
-        for capture_name in (
-            "_rgb_capture",
-            "_depth_capture",
-            "_overlay_capture",
-            "_color_to_depth_overlay_capture",
-        ):
+        for capture_name in ("_rgb_capture", "_video_capture"):
             capture = getattr(self, capture_name, None)
             if capture is not None:
                 capture.release()
             setattr(self, capture_name, None)
+        self._rgb_files = []
         self._frame_count = 0
         self._current_frame = 0
         self._frame_slider.blockSignals(True)
@@ -219,64 +197,70 @@ class DataViewerPage(QWidget):
         self._frame_slider.setValue(0)
         self._frame_slider.blockSignals(False)
         self._frame_label.setText("0 / 0")
-        for widget in (self._previous_button, self._play_button, self._next_button, self._frame_slider):
+        for widget in (
+            self._previous_button,
+            self._play_button,
+            self._next_button,
+            self._frame_slider,
+        ):
             widget.setEnabled(False)
 
     def _load_preview(self, bag_dir: Path) -> None:
         self._release_preview()
         import cv2
 
-        rgb_path = bag_dir / "rgb.mp4"
-        depth_path = bag_dir / "depth_preview.mp4"
-        overlay_path = bag_dir / "rgb_depth_overlay.mp4"
-        color_to_depth_overlay_path = bag_dir / "color_to_depth_overlay.mp4"
-        if rgb_path.is_file():
-            capture = cv2.VideoCapture(str(rgb_path))
+        rgb_dir = bag_dir / "rgb"
+        if rgb_dir.is_dir():
+            self._rgb_files = sorted(rgb_dir.glob("frame_*.jpg"))
+
+        # JPEG 用于逐帧检查，rgb.mp4 用于连续视频回放。
+        video_path = bag_dir / "rgb.mp4"
+        if not self._rgb_files and video_path.is_file():
+            capture = cv2.VideoCapture(str(video_path))
             if capture.isOpened():
                 self._rgb_capture = capture
-        if depth_path.is_file():
-            capture = cv2.VideoCapture(str(depth_path))
-            if capture.isOpened():
-                self._depth_capture = capture
-        if overlay_path.is_file():
-            capture = cv2.VideoCapture(str(overlay_path))
-            if capture.isOpened():
-                self._overlay_capture = capture
-        if color_to_depth_overlay_path.is_file():
-            capture = cv2.VideoCapture(str(color_to_depth_overlay_path))
-            if capture.isOpened():
-                self._color_to_depth_overlay_capture = capture
 
-        captures = [
-            capture
-            for capture in (
-                self._rgb_capture,
-                self._depth_capture,
-                self._overlay_capture,
-                self._color_to_depth_overlay_capture,
-            )
-            if capture is not None
-        ]
-        if not captures:
-            self._rgb_view.setText("没有 RGB 视频")
-            self._depth_view.setText("没有 Depth 预览")
-            self._overlay_view.setText("没有 D2C 叠加预览")
-            self._color_to_depth_overlay_view.setText("没有 C2D 叠加预览")
+        if video_path.is_file():
+            capture = cv2.VideoCapture(str(video_path))
+            if capture.isOpened():
+                self._video_capture = capture
+
+        counts: list[int] = []
+        if self._rgb_files:
+            counts.append(len(self._rgb_files))
+        for capture in (self._rgb_capture, self._video_capture):
+            if capture is not None:
+                count = max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+                if count > 0:
+                    counts.append(count)
+
+        if not counts:
+            self._rgb_view.setText("没有 RGB JPEG")
+            self._video_view.setText("没有 RGB 视频")
             return
 
-        counts = [max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT))) for capture in captures]
-        self._frame_count = min(count for count in counts if count > 0) if any(counts) else 0
-        fps_values = [capture.get(cv2.CAP_PROP_FPS) for capture in captures]
-        self._preview_fps = next((fps for fps in fps_values if fps and fps > 0), 30.0)
+        self._frame_count = min(counts)
+        fps_values = [
+            capture.get(cv2.CAP_PROP_FPS)
+            for capture in (self._rgb_capture, self._video_capture)
+            if capture is not None
+        ]
+        self._preview_fps = next(
+            (fps for fps in fps_values if fps and fps > 0),
+            30.0,
+        )
         if self._frame_count <= 0:
-            self._rgb_view.setText("视频帧数无效")
-            self._depth_view.setText("视频帧数无效")
-            self._overlay_view.setText("视频帧数无效")
-            self._color_to_depth_overlay_view.setText("视频帧数无效")
+            self._rgb_view.setText("RGB 帧数无效")
+            self._video_view.setText("RGB 视频帧数无效")
             return
 
         self._frame_slider.setRange(0, self._frame_count - 1)
-        for widget in (self._previous_button, self._play_button, self._next_button, self._frame_slider):
+        for widget in (
+            self._previous_button,
+            self._play_button,
+            self._next_button,
+            self._frame_slider,
+        ):
             widget.setEnabled(True)
         self._show_frame(0)
 
@@ -305,45 +289,35 @@ class DataViewerPage(QWidget):
             return
         frame_index = max(0, min(frame_index, self._frame_count - 1))
         self._current_frame = frame_index
-        rgb_pixmap = self._capture_pixmap(self._rgb_capture, frame_index)
-        depth_pixmap = self._capture_pixmap(self._depth_capture, frame_index)
-        overlay_pixmap = self._capture_pixmap(self._overlay_capture, frame_index)
-        color_to_depth_overlay_pixmap = self._capture_pixmap(
-            self._color_to_depth_overlay_capture,
-            frame_index,
-        )
+        if self._rgb_files:
+            rgb_pixmap = QPixmap(str(self._rgb_files[frame_index]))
+            if rgb_pixmap.isNull():
+                rgb_pixmap = None
+        else:
+            rgb_pixmap = self._capture_pixmap(self._rgb_capture, frame_index)
+        video_pixmap = self._capture_pixmap(self._video_capture, frame_index)
+
         if rgb_pixmap is not None:
             self._rgb_view.setPixmap(
-                rgb_pixmap.scaled(self._rgb_view.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            )
-        else:
-            self._rgb_view.setText("没有 RGB 视频")
-        if depth_pixmap is not None:
-            self._depth_view.setPixmap(
-                depth_pixmap.scaled(self._depth_view.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            )
-        else:
-            self._depth_view.setText("没有 Depth 预览")
-        if overlay_pixmap is not None:
-            self._overlay_view.setPixmap(
-                overlay_pixmap.scaled(
-                    self._overlay_view.size(),
+                rgb_pixmap.scaled(
+                    self._rgb_view.size(),
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
         else:
-            self._overlay_view.setText("没有 D2C 叠加预览")
-        if color_to_depth_overlay_pixmap is not None:
-            self._color_to_depth_overlay_view.setPixmap(
-                color_to_depth_overlay_pixmap.scaled(
-                    self._color_to_depth_overlay_view.size(),
+            self._rgb_view.setText("没有 RGB JPEG")
+        if video_pixmap is not None:
+            self._video_view.setPixmap(
+                video_pixmap.scaled(
+                    self._video_view.size(),
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
         else:
-            self._color_to_depth_overlay_view.setText("没有 C2D 叠加预览")
+            self._video_view.setText("没有 RGB 视频")
+
         self._frame_slider.blockSignals(True)
         self._frame_slider.setValue(frame_index)
         self._frame_slider.blockSignals(False)
@@ -439,9 +413,7 @@ class DataViewerPage(QWidget):
         self._edit_tags_button.setEnabled(bool(batch.bags))
         self._release_preview()
         self._rgb_view.setText("选择批次中的一个 Bag 预览")
-        self._depth_view.setText("选择批次中的一个 Bag 预览")
-        self._overlay_view.setText("选择批次中的一个 Bag 预览")
-        self._color_to_depth_overlay_view.setText("选择批次中的一个 Bag 预览")
+        self._video_view.setText("选择批次中的一个 Bag 预览")
         summary = batch.get_summary()
         rows = [
             ("批次 ID", batch.batch_id),
@@ -473,9 +445,7 @@ class DataViewerPage(QWidget):
             self._release_preview()
             self._detail.setPlainText(f"{title}\n（无 manifest）")
             self._rgb_view.setText("无 manifest")
-            self._depth_view.setText("无 manifest")
-            self._overlay_view.setText("无 manifest")
-            self._color_to_depth_overlay_view.setText("无 manifest")
+            self._video_view.setText("无 manifest")
             return
 
         m = bag.manifest
@@ -516,10 +486,9 @@ class DataViewerPage(QWidget):
             ("超阈值帧数", str(delta.exceeded_count)),
             ("标定状态", m.calibration_status),
             ("设备序列号", m.device_serial or "—"),
+            ("RGB JPEG", "✓" if m.has_rgb_images else "✗"),
+            ("Aligned Depth NPZ", "✓" if m.has_aligned_depth else "✗"),
             ("RGB 视频", "✓" if m.has_rgb_video else "✗"),
-            ("Depth 预览", "✓" if m.has_depth_preview else "✗"),
-            ("D2C 叠加", "✓" if m.has_rgb_depth_overlay else "✗"),
-            ("C2D 叠加", "✓" if m.has_color_to_depth_overlay else "✗"),
         ]
         if csv_meta:
             rows.append(("CSV 行数", f"{csv_meta.get('row_count', 0):,}"))

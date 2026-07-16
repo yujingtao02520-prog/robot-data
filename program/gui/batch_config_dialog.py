@@ -9,7 +9,6 @@ from pathlib import Path
 
 from PyQt6.QtCore import QDate, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
@@ -216,10 +215,33 @@ class BatchConfigDialog(QDialog):
         layout = QFormLayout(tab)
 
         self.chunk_spin = QSpinBox()
-        self.chunk_spin.setRange(30, 1000)
-        self.chunk_spin.setValue(120)
+        self.chunk_spin.setRange(10, 120)
+        self.chunk_spin.setValue(30)
         self.chunk_spin.setSuffix(" 帧/块")
-        layout.addRow("Depth 分块:", self.chunk_spin)
+        layout.addRow("Aligned Depth 分块:", self.chunk_spin)
+
+        self.compression_spin = QSpinBox()
+        self.compression_spin.setRange(1, 9)
+        self.compression_spin.setValue(1)
+        layout.addRow("NPZ 压缩级别:", self.compression_spin)
+
+        self.npz_worker_spin = QSpinBox()
+        self.npz_worker_spin.setRange(1, 4)
+        self.npz_worker_spin.setValue(2)
+        self.npz_worker_spin.setSuffix(" 个线程")
+        layout.addRow("NPZ 压缩并发:", self.npz_worker_spin)
+
+        self.playback_rate_combo = QComboBox()
+        for rate in (1.0, 2.0, 4.0):
+            self.playback_rate_combo.addItem(f"{rate:g}×", rate)
+        self.playback_rate_combo.setCurrentIndex(1)
+        layout.addRow("Bag 回放倍率:", self.playback_rate_combo)
+
+        self.bag_worker_spin = QSpinBox()
+        self.bag_worker_spin.setRange(1, 4)
+        self.bag_worker_spin.setValue(2)
+        self.bag_worker_spin.setSuffix(" 个进程")
+        layout.addRow("Bag 并发:", self.bag_worker_spin)
 
         self.delta_spin = QSpinBox()
         self.delta_spin.setRange(1, 1000)
@@ -227,29 +249,11 @@ class BatchConfigDialog(QDialog):
         self.delta_spin.setSuffix(" ms")
         layout.addRow("最大匹配误差:", self.delta_spin)
 
-        self.min_depth_spin = QSpinBox()
-        self.min_depth_spin.setRange(0, 1000)
-        self.min_depth_spin.setValue(20)
-        self.min_depth_spin.setSuffix(" mm")
-        layout.addRow("最小深度:", self.min_depth_spin)
-
-        self.max_depth_spin = QSpinBox()
-        self.max_depth_spin.setRange(100, 10000)
-        self.max_depth_spin.setValue(5000)
-        self.max_depth_spin.setSuffix(" mm")
-        layout.addRow("最大深度:", self.max_depth_spin)
-
-        self.overlay_check = QCheckBox(
-            "Depth→Color：深度对齐到 RGB 网格并生成叠加视频"
+        output_summary = QLineEdit(
+            "D2C JPEG + aligned Depth NPZ + 1920×1080 RGB NVENC 视频"
         )
-        self.overlay_check.setChecked(True)
-        layout.addRow("D2C 对齐:", self.overlay_check)
-
-        self.color_to_depth_check = QCheckBox(
-            "生成 Color→Depth 低分辨率 RGB、Depth 和叠加视频"
-        )
-        self.color_to_depth_check.setChecked(False)
-        layout.addRow("C2D 对齐:", self.color_to_depth_check)
+        output_summary.setReadOnly(True)
+        layout.addRow("固定输出:", output_summary)
 
     def _load_naming_templates(self) -> None:
         """加载命名模板"""
@@ -393,11 +397,12 @@ class BatchConfigDialog(QDialog):
         # 提取选项
         extraction_options = ExtractionOptions(
             depth_chunk_frames=self.chunk_spin.value(),
+            npz_compression_level=self.compression_spin.value(),
+            npz_workers=self.npz_worker_spin.value(),
+            npz_max_pending_chunks=max(4, self.npz_worker_spin.value() * 2),
+            playback_rate=float(self.playback_rate_combo.currentData()),
+            bag_workers=self.bag_worker_spin.value(),
             max_match_delta_ms=float(self.delta_spin.value()),
-            min_depth_mm=float(self.min_depth_spin.value()),
-            max_depth_mm=float(self.max_depth_spin.value()),
-            write_rgb_depth_overlay=self.overlay_check.isChecked(),
-            write_color_to_depth=self.color_to_depth_check.isChecked(),
         )
 
         # 创建配置
@@ -434,16 +439,15 @@ class BatchConfigDialog(QDialog):
 
         # 提取选项
         if config.extraction_options:
-            self.chunk_spin.setValue(config.extraction_options.depth_chunk_frames)
-            self.delta_spin.setValue(int(config.extraction_options.max_match_delta_ms))
-            self.min_depth_spin.setValue(int(config.extraction_options.min_depth_mm))
-            self.max_depth_spin.setValue(int(config.extraction_options.max_depth_mm))
-            self.overlay_check.setChecked(
-                config.extraction_options.write_rgb_depth_overlay
-            )
-            self.color_to_depth_check.setChecked(
-                config.extraction_options.write_color_to_depth
-            )
+            options = config.extraction_options
+            self.chunk_spin.setValue(options.depth_chunk_frames)
+            self.compression_spin.setValue(options.npz_compression_level)
+            self.npz_worker_spin.setValue(options.npz_workers)
+            rate_index = self.playback_rate_combo.findData(float(options.playback_rate))
+            if rate_index >= 0:
+                self.playback_rate_combo.setCurrentIndex(rate_index)
+            self.bag_worker_spin.setValue(options.bag_workers)
+            self.delta_spin.setValue(int(options.max_match_delta_ms))
 
     def _on_ok(self) -> None:
         """确定按钮事件"""

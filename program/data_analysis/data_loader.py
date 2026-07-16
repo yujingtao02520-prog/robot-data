@@ -26,6 +26,8 @@ class BagItem:
     manifest: BagManifest | None = None
     csv_row_count: int = 0
     has_csv: bool = False
+    has_rgb_images: bool = False
+    has_aligned_depth: bool = False
     has_rgb_video: bool = False
     has_depth_preview: bool = False
     has_rgb_depth_overlay: bool = False
@@ -43,6 +45,8 @@ class BagItem:
             duration_ms=manifest.duration_ms,
             manifest=manifest,
             has_csv=True,  # 假设存在，后续检查
+            has_rgb_images=manifest.has_rgb_images,
+            has_aligned_depth=manifest.has_aligned_depth,
             has_rgb_video=manifest.has_rgb_video,
             has_depth_preview=manifest.has_depth_preview,
             has_rgb_depth_overlay=manifest.has_rgb_depth_overlay,
@@ -188,6 +192,8 @@ class DataLoader:
                 manifest=manifest,
                 csv_row_count=row_count,
                 has_csv=has_csv,
+                has_rgb_images=manifest.has_rgb_images,
+                has_aligned_depth=manifest.has_aligned_depth,
                 has_rgb_video=manifest.has_rgb_video,
                 has_depth_preview=manifest.has_depth_preview,
                 has_rgb_depth_overlay=manifest.has_rgb_depth_overlay,

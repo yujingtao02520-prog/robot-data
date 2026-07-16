@@ -8,7 +8,7 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QApplication,
-    QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -128,7 +128,7 @@ class MainWindow(QMainWindow):
         title.setObjectName("title")
         layout.addWidget(title)
         subtitle = QLabel(
-            "选择数据文件夹或 Bag，自动配对相机参数 JSON，输出 RGB、原始 Depth 和匹配报告。",
+            "固定使用 D2C：输出原始质量 JPEG、对齐到 RGB 的 Depth NPZ 和 RGB 视频。",
             root,
         )
         subtitle.setObjectName("subtitle")
@@ -174,10 +174,10 @@ class MainWindow(QMainWindow):
         form.addRow("输出目录", output_row)
 
         self.chunk_spin = QSpinBox(root)
-        self.chunk_spin.setRange(30, 1000)
-        self.chunk_spin.setValue(120)
+        self.chunk_spin.setRange(10, 120)
+        self.chunk_spin.setValue(30)
         self.chunk_spin.setSuffix(" 帧/块")
-        form.addRow("Depth 分块", self.chunk_spin)
+        form.addRow("Aligned Depth 分块", self.chunk_spin)
 
         self.delta_spin = QSpinBox(root)
         self.delta_spin.setRange(1, 1000)
@@ -185,19 +185,24 @@ class MainWindow(QMainWindow):
         self.delta_spin.setSuffix(" ms")
         form.addRow("最大匹配误差", self.delta_spin)
 
-        self.d2c_check = QCheckBox(
-            "Depth→Color：深度对齐到 1920×1080 RGB，并生成叠加视频",
-            root,
-        )
-        self.d2c_check.setChecked(True)
-        form.addRow("D2C 对齐", self.d2c_check)
+        self.playback_rate_combo = QComboBox(root)
+        for rate in (1.0, 2.0, 4.0):
+            self.playback_rate_combo.addItem(f"{rate:g}×", rate)
+        self.playback_rate_combo.setCurrentIndex(1)
+        form.addRow("Bag 回放倍率", self.playback_rate_combo)
 
-        self.c2d_check = QCheckBox(
-            "Color→Depth：RGB 对齐到 640×576 Depth，并生成 RGB、Depth 和叠加视频",
+        self.worker_spin = QSpinBox(root)
+        self.worker_spin.setRange(1, 4)
+        self.worker_spin.setValue(2)
+        self.worker_spin.setSuffix(" 个进程")
+        form.addRow("Bag 并发", self.worker_spin)
+
+        d2c_summary = QLabel(
+            "固定 D2C：JPEG + 1920×1080 aligned Depth NPZ + 1920×1080 RGB NVENC 视频",
             root,
         )
-        self.c2d_check.setChecked(False)
-        form.addRow("C2D 对齐", self.c2d_check)
+        d2c_summary.setWordWrap(True)
+        form.addRow("输出模式", d2c_summary)
         layout.addLayout(form)
 
         action_row = QHBoxLayout()
@@ -314,8 +319,8 @@ class MainWindow(QMainWindow):
             self.output_edit,
             self.chunk_spin,
             self.delta_spin,
-            self.d2c_check,
-            self.c2d_check,
+            self.playback_rate_combo,
+            self.worker_spin,
             self.start_button,
             self.bag_list,
         ):
@@ -339,10 +344,13 @@ class MainWindow(QMainWindow):
         if data.get("status") != "succeeded":
             return False
         outputs = data.get("outputs") or {}
-        options = self.batch_config.extraction_options
-        if options.write_rgb_depth_overlay and not outputs.get("rgb_depth_overlay"):
+        if not outputs.get("rgb_directory"):
             return False
-        if options.write_color_to_depth and not outputs.get("color_to_depth_overlay"):
+        if not outputs.get("aligned_depth_directory"):
+            return False
+        if self.batch_config.extraction_options.write_rgb_video and not outputs.get(
+            "rgb_video"
+        ):
             return False
         input_bag = data.get("input_bag")
         if not input_bag:
@@ -372,8 +380,8 @@ class MainWindow(QMainWindow):
         options = self.batch_config.extraction_options
         options.depth_chunk_frames = self.chunk_spin.value()
         options.max_match_delta_ms = float(self.delta_spin.value())
-        options.write_rgb_depth_overlay = self.d2c_check.isChecked()
-        options.write_color_to_depth = self.c2d_check.isChecked()
+        options.playback_rate = float(self.playback_rate_combo.currentData())
+        options.bag_workers = self.worker_spin.value()
 
         output_text = self.output_edit.text().strip()
         if not output_text:
@@ -513,8 +521,10 @@ class MainWindow(QMainWindow):
             opts = self.batch_config.extraction_options
             self.chunk_spin.setValue(opts.depth_chunk_frames)
             self.delta_spin.setValue(int(opts.max_match_delta_ms))
-            self.d2c_check.setChecked(opts.write_rgb_depth_overlay)
-            self.c2d_check.setChecked(opts.write_color_to_depth)
+            rate_index = self.playback_rate_combo.findData(float(opts.playback_rate))
+            if rate_index >= 0:
+                self.playback_rate_combo.setCurrentIndex(rate_index)
+            self.worker_spin.setValue(int(opts.bag_workers))
 
     def _on_finished(self) -> None:
         self._set_running(False)

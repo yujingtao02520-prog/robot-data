@@ -14,7 +14,7 @@ class DataLoaderTagEditingTest(unittest.TestCase):
         self.bag_dir.mkdir()
         self.manifest_path = self.bag_dir / "manifest.json"
         self.manifest = {
-            "schema": "robot_data.rgbd_extract.v1",
+            "schema": "robot_data.rgbd_extract.v2",
             "status": "succeeded",
             "input_bag": "/raw/bag_001.bag",
             "output_dir": str(self.bag_dir),
@@ -23,7 +23,7 @@ class DataLoaderTagEditingTest(unittest.TestCase):
             "matched_frames": 30,
             "rejected_framesets": 0,
             "rgb_size": [1920, 1080],
-            "depth_size": [640, 576],
+            "aligned_depth_size": [1920, 1080],
             "depth_chunks": [],
             "depth_scale_mm_min": 1.0,
             "depth_scale_mm_max": 1.0,
@@ -99,12 +99,11 @@ class DataLoaderTagEditingTest(unittest.TestCase):
         self.assertEqual(refreshed.operator_id, "007")
         self.assertEqual(refreshed.notes, "已复核")
 
-    def test_scan_batches_reports_rgb_depth_overlay(self) -> None:
+    def test_scan_batches_reports_minimal_d2c_outputs(self) -> None:
         self.manifest["outputs"] = {
+            "rgb_directory": "rgb",
+            "aligned_depth_directory": "depth",
             "rgb_video": "rgb.mp4",
-            "depth_preview": "depth_preview.mp4",
-            "rgb_depth_overlay": "rgb_depth_overlay.mp4",
-            "color_to_depth_overlay": "color_to_depth_overlay.mp4",
         }
         self.manifest_path.write_text(
             json.dumps(self.manifest, ensure_ascii=False),
@@ -113,10 +112,11 @@ class DataLoaderTagEditingTest(unittest.TestCase):
 
         bag = DataLoader(self.output_root).scan_batches()[0].bags[0]
 
+        self.assertTrue(bag.has_rgb_images)
+        self.assertTrue(bag.has_aligned_depth)
         self.assertTrue(bag.has_rgb_video)
-        self.assertTrue(bag.has_depth_preview)
-        self.assertTrue(bag.has_rgb_depth_overlay)
-        self.assertTrue(bag.has_color_to_depth_overlay)
+        self.assertFalse(bag.has_depth_preview)
+        self.assertFalse(bag.has_rgb_depth_overlay)
 
     def test_update_manifest_tags_rejects_empty_batch_id(self) -> None:
         loader = DataLoader(self.output_root)

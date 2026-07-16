@@ -77,6 +77,8 @@ class BagManifest:
     depth_scale_mm_max: float
     match_delta_stats: MatchDeltaStats
     batch_info: BatchInfo | None
+    has_rgb_images: bool
+    has_aligned_depth: bool
     has_rgb_video: bool
     has_depth_preview: bool
     has_rgb_depth_overlay: bool
@@ -88,7 +90,7 @@ class BagManifest:
     def from_dict(cls, data: dict[str, Any]) -> BagManifest:
         """从字典创建实例"""
         rgb_size = data.get("rgb_size", [])
-        depth_size = data.get("depth_size", [])
+        depth_size = data.get("aligned_depth_size") or data.get("depth_size", [])
 
         match_delta = MatchDeltaStats.from_dict(
             data.get("match_delta_us", {})
@@ -117,6 +119,8 @@ class BagManifest:
             depth_scale_mm_max=float(data.get("depth_scale_mm_max", 0.0)),
             match_delta_stats=match_delta,
             batch_info=batch_info,
+            has_rgb_images=outputs.get("rgb_directory") is not None,
+            has_aligned_depth=outputs.get("aligned_depth_directory") is not None,
             has_rgb_video=outputs.get("rgb_video") is not None,
             has_depth_preview=outputs.get("depth_preview") is not None,
             has_rgb_depth_overlay=outputs.get("rgb_depth_overlay") is not None,

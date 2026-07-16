@@ -1,4 +1,7 @@
+from collections import deque
+from concurrent.futures import Future
 import threading
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,9 +14,14 @@ from program.batch_config import (
 )
 from program.extractor import (
     ExtractOptions,
+    _AsyncDepthChunkWriter,
+    _DepthChunkResult,
     _depth_colormap,
     _merge_sdk_calibration,
-    _prepare_color_to_depth_frames,
+    _sequence_integrity,
+    _timestamp_integrity,
+    _write_color_jpeg,
+    _write_depth_chunk_level,
     extract_many,
     output_directory_for_bag,
 )
@@ -77,6 +85,7 @@ class ExtractorTest(unittest.TestCase):
             results = extract_many(
                 [Path("/raw/a.bag"), Path("/raw/b.bag")],
                 Path("/out"),
+                ExtractOptions(bag_workers=1),
                 pause_event=threading.Event(),
                 bag_completed=lambda bag, manifest: completed.append(
                     (bag, manifest["matched_frames"])
@@ -101,48 +110,110 @@ class ExtractorTest(unittest.TestCase):
 
     def test_default_options_are_safe(self) -> None:
         options = ExtractOptions()
-        self.assertGreater(options.depth_chunk_frames, 0)
-        self.assertGreater(options.max_depth_mm, options.min_depth_mm)
-        self.assertGreater(options.max_match_delta_ms, 0)
-        self.assertTrue(options.write_rgb_depth_overlay)
-        self.assertFalse(options.write_color_to_depth)
+        self.assertEqual(options.depth_chunk_frames, 30)
+        self.assertEqual(options.npz_compression_level, 1)
+        self.assertEqual(options.npz_workers, 2)
+        self.assertEqual(options.bag_workers, 2)
+        self.assertEqual(options.playback_rate, 2.0)
+        self.assertEqual((options.video_width, options.video_height), (1920, 1080))
+        self.assertTrue(options.write_rgb_images)
+        self.assertTrue(options.write_rgb_video)
 
-    def test_mjpg_is_converted_before_color_to_depth_alignment(self) -> None:
-        mjpg, rgb = object(), object()
-        converted = object()
+    def test_async_writer_reaps_completed_chunks_without_backpressure(self) -> None:
+        import numpy as np
 
-        class FrameSet:
-            def __init__(self) -> None:
-                self.pushed = None
+        completed = Future()
+        completed.set_result(_DepthChunkResult("chunk_0.npz", 1, 1, 0.01))
+        submitted = Future()
+        submitted.set_result(_DepthChunkResult("chunk_1.npz", 1, 1, 0.01))
 
-            def push_frame(self, frame) -> None:
-                self.pushed = frame
+        writer = _AsyncDepthChunkWriter.__new__(_AsyncDepthChunkWriter)
+        writer.output_dir = Path("/unused")
+        writer.compression_level = 1
+        writer.max_pending_chunks = 1
+        writer.np = np
+        writer.executor = SimpleNamespace(submit=lambda *args: submitted)
+        writer.pending = deque([(0, completed)])
+        writer.completed = {}
+        writer.backpressure_count = 0
+        pauses: list[str] = []
 
-            def get_color_frame(self):
-                return SimpleNamespace(get_format=lambda: rgb)
-
-        frames = FrameSet()
-        color = SimpleNamespace(get_format=lambda: mjpg)
-        converter = SimpleNamespace(
-            set_format_convert_format=lambda value: setattr(converter, "target", value),
-            process=lambda frame: converted,
+        writer.submit(
+            1,
+            [np.zeros((2, 2), dtype=np.uint16)],
+            [1],
+            [100],
+            [110],
+            [1.0],
+            pause_playback=lambda: pauses.append("pause"),
+            resume_playback=lambda: pauses.append("resume"),
         )
-        sdk = {
-            "OBFormat": SimpleNamespace(MJPG=mjpg, RGB=rgb),
-            "OBConvertFormat": SimpleNamespace(MJPG_TO_RGB888="mjpg-to-rgb"),
-        }
 
-        result, conversion = _prepare_color_to_depth_frames(
-            frames,
-            color,
-            sdk,
-            converter,
+        self.assertEqual(writer.backpressure_count, 0)
+        self.assertEqual(pauses, [])
+        self.assertIn(0, writer.completed)
+        self.assertEqual(len(writer.pending), 1)
+
+    def test_level1_npz_is_numpy_compatible(self) -> None:
+        import numpy as np
+
+        frames = tuple(
+            np.full((3, 4), value, dtype=np.uint16)
+            for value in range(3)
         )
+        with tempfile.TemporaryDirectory() as temporary:
+            result = _write_depth_chunk_level(
+                Path(temporary),
+                0,
+                frames,
+                (0, 1, 2),
+                (100, 200, 300),
+                (110, 210, 310),
+                (1.0, 1.0, 1.0),
+                1,
+                np,
+            )
+            with np.load(Path(temporary) / result.name) as data:
+                self.assertEqual(data["depth_raw"].shape, (3, 3, 4))
+                self.assertEqual(data["depth_raw"].dtype, np.uint16)
+                self.assertEqual(data["frame_index"].tolist(), [0, 1, 2])
+                self.assertEqual(
+                    data["depth_timestamp_us"].tolist(),
+                    [110, 210, 310],
+                )
+                self.assertEqual(data["depth_scale_mm"].dtype, np.float32)
 
-        self.assertIs(result, frames)
-        self.assertIs(frames.pushed, converted)
-        self.assertEqual(converter.target, "mjpg-to-rgb")
-        self.assertEqual(conversion, "MJPG_TO_RGB888")
+    def test_mjpg_jpeg_is_written_without_reencoding(self) -> None:
+        import cv2
+        import numpy as np
+
+        mjpg = object()
+        payload = b"\xff\xd8test-jpeg\xff\xd9"
+        frame = SimpleNamespace(
+            get_format=lambda: mjpg,
+            get_data=lambda: payload,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "frame_000000.jpg"
+            mode = _write_color_jpeg(
+                frame,
+                target,
+                cv2=cv2,
+                np=np,
+                ob_format=SimpleNamespace(MJPG=mjpg),
+            )
+            self.assertEqual(mode, "mjpg_passthrough")
+            self.assertEqual(target.read_bytes(), payload)
+
+    def test_integrity_metrics_detect_gaps(self) -> None:
+        import numpy as np
+
+        sequence = _sequence_integrity([10, 11, 14, 14], np)
+        timestamps = _timestamp_integrity([100, 200, 500, 400], np)
+        self.assertEqual(sequence["gap_event_count"], 1)
+        self.assertEqual(sequence["estimated_missing_frames"], 2)
+        self.assertEqual(sequence["duplicate_or_regression_count"], 1)
+        self.assertEqual(timestamps["non_monotonic_count"], 1)
 
     def test_depth_colormap_uses_distinct_colors_and_masks_zero(self) -> None:
         import cv2

@@ -86,17 +86,19 @@ class NamingRule:
 
 @dataclass
 class ExtractionOptions:
-    """提取选项
-
-    定义数据提取过程中的各种参数。
-    """
+    """固定 D2C 最小输出和并行处理参数。"""
+    write_rgb_images: bool = True
     write_rgb_video: bool = True
-    write_depth_preview: bool = True
-    write_rgb_depth_overlay: bool = True
-    write_color_to_depth: bool = False
-    depth_chunk_frames: int = 120
-    min_depth_mm: float = 20.0
-    max_depth_mm: float = 5000.0
+    depth_chunk_frames: int = 30
+    npz_compression_level: int = 1
+    npz_workers: int = 2
+    npz_max_pending_chunks: int = 4
+    playback_rate: float = 2.0
+    bag_workers: int = 2
+    video_width: int = 1920
+    video_height: int = 1080
+    video_encoder: str = "h264_nvenc"
+    video_preset: str = "p1"
     default_fps: float = 30.0
     max_match_delta_ms: float = 50.0
     max_frames: int | None = None
