@@ -104,6 +104,7 @@ class DataLoaderTagEditingTest(unittest.TestCase):
             "rgb_video": "rgb.mp4",
             "depth_preview": "depth_preview.mp4",
             "rgb_depth_overlay": "rgb_depth_overlay.mp4",
+            "color_to_depth_overlay": "color_to_depth_overlay.mp4",
         }
         self.manifest_path.write_text(
             json.dumps(self.manifest, ensure_ascii=False),
@@ -115,6 +116,7 @@ class DataLoaderTagEditingTest(unittest.TestCase):
         self.assertTrue(bag.has_rgb_video)
         self.assertTrue(bag.has_depth_preview)
         self.assertTrue(bag.has_rgb_depth_overlay)
+        self.assertTrue(bag.has_color_to_depth_overlay)
 
     def test_update_manifest_tags_rejects_empty_batch_id(self) -> None:
         loader = DataLoader(self.output_root)

@@ -29,6 +29,7 @@ class BagItem:
     has_rgb_video: bool = False
     has_depth_preview: bool = False
     has_rgb_depth_overlay: bool = False
+    has_color_to_depth_overlay: bool = False
 
     @classmethod
     def from_manifest(cls, manifest: BagManifest) -> BagItem:
@@ -45,6 +46,7 @@ class BagItem:
             has_rgb_video=manifest.has_rgb_video,
             has_depth_preview=manifest.has_depth_preview,
             has_rgb_depth_overlay=manifest.has_rgb_depth_overlay,
+            has_color_to_depth_overlay=manifest.has_color_to_depth_overlay,
         )
 
 
@@ -189,6 +191,7 @@ class DataLoader:
                 has_rgb_video=manifest.has_rgb_video,
                 has_depth_preview=manifest.has_depth_preview,
                 has_rgb_depth_overlay=manifest.has_rgb_depth_overlay,
+                has_color_to_depth_overlay=manifest.has_color_to_depth_overlay,
             )
 
             batches_dict[batch_id].add_bag(bag_item)

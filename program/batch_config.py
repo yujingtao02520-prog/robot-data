@@ -93,6 +93,7 @@ class ExtractionOptions:
     write_rgb_video: bool = True
     write_depth_preview: bool = True
     write_rgb_depth_overlay: bool = True
+    write_color_to_depth: bool = False
     depth_chunk_frames: int = 120
     min_depth_mm: float = 20.0
     max_depth_mm: float = 5000.0

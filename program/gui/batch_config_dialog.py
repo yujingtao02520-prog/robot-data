@@ -239,9 +239,17 @@ class BatchConfigDialog(QDialog):
         self.max_depth_spin.setSuffix(" mm")
         layout.addRow("最大深度:", self.max_depth_spin)
 
-        self.overlay_check = QCheckBox("使用 Orbbec AlignFilter 对齐到 RGB 并生成叠加视频")
+        self.overlay_check = QCheckBox(
+            "Depth→Color：深度对齐到 RGB 网格并生成叠加视频"
+        )
         self.overlay_check.setChecked(True)
-        layout.addRow("空间对齐:", self.overlay_check)
+        layout.addRow("D2C 对齐:", self.overlay_check)
+
+        self.color_to_depth_check = QCheckBox(
+            "生成 Color→Depth 低分辨率 RGB、Depth 和叠加视频"
+        )
+        self.color_to_depth_check.setChecked(False)
+        layout.addRow("C2D 对齐:", self.color_to_depth_check)
 
     def _load_naming_templates(self) -> None:
         """加载命名模板"""
@@ -389,6 +397,7 @@ class BatchConfigDialog(QDialog):
             min_depth_mm=float(self.min_depth_spin.value()),
             max_depth_mm=float(self.max_depth_spin.value()),
             write_rgb_depth_overlay=self.overlay_check.isChecked(),
+            write_color_to_depth=self.color_to_depth_check.isChecked(),
         )
 
         # 创建配置
@@ -431,6 +440,9 @@ class BatchConfigDialog(QDialog):
             self.max_depth_spin.setValue(int(config.extraction_options.max_depth_mm))
             self.overlay_check.setChecked(
                 config.extraction_options.write_rgb_depth_overlay
+            )
+            self.color_to_depth_check.setChecked(
+                config.extraction_options.write_color_to_depth
             )
 
     def _on_ok(self) -> None:

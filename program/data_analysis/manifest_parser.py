@@ -80,6 +80,7 @@ class BagManifest:
     has_rgb_video: bool
     has_depth_preview: bool
     has_rgb_depth_overlay: bool
+    has_color_to_depth_overlay: bool
     calibration_status: str
     device_serial: str = ""
 
@@ -119,6 +120,7 @@ class BagManifest:
             has_rgb_video=outputs.get("rgb_video") is not None,
             has_depth_preview=outputs.get("depth_preview") is not None,
             has_rgb_depth_overlay=outputs.get("rgb_depth_overlay") is not None,
+            has_color_to_depth_overlay=outputs.get("color_to_depth_overlay") is not None,
             calibration_status=calibration.get("status", "unknown"),
             device_serial=calibration.get("device_serial", ""),
         )

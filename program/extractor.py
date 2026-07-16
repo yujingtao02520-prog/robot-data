@@ -24,6 +24,7 @@ class ExtractOptions:
     write_rgb_video: bool = True
     write_depth_preview: bool = True
     write_rgb_depth_overlay: bool = True
+    write_color_to_depth: bool = False
     depth_chunk_frames: int = 120
     min_depth_mm: float = 20.0
     max_depth_mm: float = 5000.0
@@ -199,6 +200,8 @@ def _load_runtime() -> tuple[Any, Any, dict[str, Any]]:
     from pyorbbecsdk import (
         AlignFilter,
         Config,
+        FormatConvertFilter,
+        OBConvertFormat,
         OBFormat,
         OBFrameAggregateOutputMode,
         OBPlaybackStatus,
@@ -211,6 +214,8 @@ def _load_runtime() -> tuple[Any, Any, dict[str, Any]]:
     return cv2, np, {
         "AlignFilter": AlignFilter,
         "Config": Config,
+        "FormatConvertFilter": FormatConvertFilter,
+        "OBConvertFormat": OBConvertFormat,
         "OBFormat": OBFormat,
         "OBFrameAggregateOutputMode": OBFrameAggregateOutputMode,
         "OBPlaybackStatus": OBPlaybackStatus,
@@ -240,6 +245,33 @@ def _color_to_bgr(frame: Any, cv2: Any, np: Any, ob_format: Any) -> Any | None:
     if frame_format == ob_format.NV21:
         return cv2.cvtColor(data.reshape((height * 3 // 2, width)), cv2.COLOR_YUV2BGR_NV21)
     return None
+
+
+def _prepare_color_to_depth_frames(
+    frames: Any,
+    color: Any,
+    sdk: dict[str, Any],
+    format_converter: Any,
+) -> tuple[Any, str | None]:
+    """让 SDK C2D AlignFilter 能处理 Bag 中的压缩彩色帧。
+
+    当前 SDK 不能直接对 MJPG 执行 C2D。FormatConvertFilter 会保留帧的
+    profile/时间戳/标定关系，并将解压后的 RGB 帧替换进原 FrameSet，随后仍由
+    AlignFilter(DEPTH_STREAM) 完成空间配准。
+    """
+    if color.get_format() != sdk["OBFormat"].MJPG:
+        return frames, None
+    format_converter.set_format_convert_format(
+        sdk["OBConvertFormat"].MJPG_TO_RGB888
+    )
+    converted = format_converter.process(color)
+    if converted is None:
+        raise RuntimeError("无法将 MJPG 彩色帧转换为 RGB，C2D 对齐无法继续")
+    frames.push_frame(converted)
+    replaced = frames.get_color_frame()
+    if replaced is None or replaced.get_format() != sdk["OBFormat"].RGB:
+        raise RuntimeError("SDK FrameSet 未接受转换后的 RGB 帧，C2D 对齐无法继续")
+    return frames, "MJPG_TO_RGB888"
 
 
 def _timestamp_us(frame: Any) -> int:
@@ -291,14 +323,21 @@ def _depth_colormap(
     np: Any,
 ) -> tuple[Any, Any]:
     depth_mm = depth_raw.astype(np.float32) * depth_scale
-    valid = (depth_mm >= min_depth_mm) & (depth_mm <= max_depth_mm)
-    normalized = np.clip(
-        (depth_mm - min_depth_mm) / (max_depth_mm - min_depth_mm),
-        0.0,
-        1.0,
+    valid = (
+        (depth_raw > 0)
+        & (depth_mm >= min_depth_mm)
+        & (depth_mm <= max_depth_mm)
     )
-    depth_8 = (normalized * 255.0).astype(np.uint8)
-    preview = cv2.applyColorMap(depth_8, cv2.COLORMAP_JET)
+    visual_min = max(float(min_depth_mm), 1.0)
+    visual_max = max(float(max_depth_mm), visual_min + 1.0)
+    clipped = np.clip(depth_mm, visual_min, visual_max)
+    normalized = (
+        np.log(clipped) - np.log(visual_min)
+    ) / (
+        np.log(visual_max) - np.log(visual_min)
+    )
+    depth_8 = (np.clip(normalized, 0.0, 1.0) * 255.0).astype(np.uint8)
+    preview = cv2.applyColorMap(depth_8, cv2.COLORMAP_TURBO)
     preview[~valid] = 0
     return preview, valid
 
@@ -364,9 +403,14 @@ def extract_bag(
     playback_status: Any | None = None
     pipeline = None
     align_filter = None
+    color_to_depth_filter = None
+    color_to_depth_format_converter = None
     rgb_writer = None
     depth_writer = None
     overlay_writer = None
+    color_to_depth_rgb_writer = None
+    color_to_depth_depth_writer = None
+    color_to_depth_overlay_writer = None
     match_file = None
     started_at = time.time()
     frame_count = 0
@@ -382,11 +426,17 @@ def extract_bag(
     rgb_size: tuple[int, int] | None = None
     depth_size: tuple[int, int] | None = None
     aligned_depth_size: tuple[int, int] | None = None
+    color_to_depth_size: tuple[int, int] | None = None
     calibration_extracted = False
     spatial_alignment: dict[str, Any] = {
         "status": "not_requested" if not options.write_rgb_depth_overlay else "pending",
         "method": "Orbbec AlignFilter",
         "target_stream": "color",
+    }
+    color_to_depth_alignment: dict[str, Any] = {
+        "status": "pending" if options.write_color_to_depth else "not_requested",
+        "method": "Orbbec AlignFilter",
+        "target_stream": "depth",
     }
     duration_ms = 0
 
@@ -417,6 +467,11 @@ def extract_bag(
         pipeline.start(config)
         if options.write_rgb_depth_overlay:
             align_filter = sdk["AlignFilter"](sdk["OBStreamType"].COLOR_STREAM)
+        if options.write_color_to_depth:
+            color_to_depth_filter = sdk["AlignFilter"](
+                sdk["OBStreamType"].DEPTH_STREAM
+            )
+            color_to_depth_format_converter = sdk["FormatConvertFilter"]()
 
         match_file = matches_path.open("w", encoding="utf-8", newline="")
         match_writer = csv.DictWriter(
@@ -493,7 +548,7 @@ def extract_bag(
                     report("已从 Bag/SDK 提取完整相机内参与 Depth-to-Color 外参", None)
                 except Exception as exc:
                     calibration_extracted = True
-                    if options.write_rgb_depth_overlay:
+                    if options.write_rgb_depth_overlay or options.write_color_to_depth:
                         raise RuntimeError(
                             f"无法从 Bag/SDK 提取完整相机标定：{exc}"
                         ) from exc
@@ -580,6 +635,79 @@ def extract_bag(
                     "overlay_alpha": overlay_alpha,
                 }
 
+            color_to_depth_bgr = None
+            color_to_depth_preview = None
+            color_to_depth_overlay = None
+            if color_to_depth_filter is not None:
+                c2d_frames, format_conversion = _prepare_color_to_depth_frames(
+                    frames,
+                    color,
+                    sdk,
+                    color_to_depth_format_converter,
+                )
+                c2d_result = color_to_depth_filter.process(c2d_frames)
+                if c2d_result is None:
+                    raise RuntimeError("C2D AlignFilter 未返回对齐 FrameSet")
+                c2d_frameset = c2d_result.as_frame_set()
+                c2d_color = c2d_frameset.get_color_frame()
+                c2d_depth = c2d_frameset.get_depth_frame()
+                if c2d_color is None or c2d_depth is None:
+                    raise RuntimeError("C2D AlignFilter 输出缺少 Color 或 Depth 帧")
+                color_to_depth_bgr = _color_to_bgr(
+                    c2d_color,
+                    cv2,
+                    np,
+                    sdk["OBFormat"],
+                )
+                if color_to_depth_bgr is None:
+                    raise RuntimeError(
+                        f"无法解码 C2D 对齐后的 Color 帧：{c2d_color.get_format()}"
+                    )
+                color_to_depth_bgr = _even(color_to_depth_bgr)
+                c2d_depth_raw = np.frombuffer(
+                    c2d_depth.get_data(),
+                    dtype=np.uint16,
+                ).reshape(
+                    (c2d_depth.get_height(), c2d_depth.get_width())
+                ).copy()
+                color_to_depth_preview, c2d_valid = _depth_colormap(
+                    c2d_depth_raw,
+                    float(c2d_depth.get_depth_scale()),
+                    options.min_depth_mm,
+                    options.max_depth_mm,
+                    cv2,
+                    np,
+                )
+                if color_to_depth_preview.shape[:2] != color_to_depth_bgr.shape[:2]:
+                    raise RuntimeError(
+                        "C2D AlignFilter 输出尺寸不一致："
+                        f"Color={color_to_depth_bgr.shape[1]}x{color_to_depth_bgr.shape[0]}，"
+                        f"Depth={color_to_depth_preview.shape[1]}x{color_to_depth_preview.shape[0]}"
+                    )
+                c2d_alpha = 0.45
+                c2d_blended = cv2.addWeighted(
+                    color_to_depth_bgr,
+                    1.0 - c2d_alpha,
+                    color_to_depth_preview,
+                    c2d_alpha,
+                    0.0,
+                )
+                color_to_depth_overlay = color_to_depth_bgr.copy()
+                color_to_depth_overlay[c2d_valid] = c2d_blended[c2d_valid]
+                color_to_depth_size = (
+                    c2d_depth.get_width(),
+                    c2d_depth.get_height(),
+                )
+                color_to_depth_alignment = {
+                    "status": "succeeded",
+                    "method": "Orbbec AlignFilter",
+                    "target_stream": "depth",
+                    "aligned_rgb_size": list(color_to_depth_size),
+                    "aligned_depth_size": list(color_to_depth_size),
+                    "color_format_conversion": format_conversion,
+                    "overlay_alpha": c2d_alpha,
+                }
+
             if rgb_writer is None and options.write_rgb_video:
                 rgb_writer = cv2.VideoWriter(
                     str(output_dir / "rgb.mp4"),
@@ -625,6 +753,42 @@ def extract_bag(
                     raise RuntimeError("无法创建 RGB-Depth 叠加预览 MP4")
             if overlay_writer is not None and overlay is not None:
                 overlay_writer.write(overlay)
+
+            if color_to_depth_rgb_writer is None and color_to_depth_bgr is not None:
+                color_to_depth_rgb_writer = cv2.VideoWriter(
+                    str(output_dir / "color_to_depth_rgb.mp4"),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    _frame_fps(depth, options.default_fps),
+                    (color_to_depth_bgr.shape[1], color_to_depth_bgr.shape[0]),
+                )
+                if not color_to_depth_rgb_writer.isOpened():
+                    raise RuntimeError("无法创建 C2D 对齐 RGB MP4")
+            if color_to_depth_rgb_writer is not None and color_to_depth_bgr is not None:
+                color_to_depth_rgb_writer.write(color_to_depth_bgr)
+
+            if color_to_depth_depth_writer is None and color_to_depth_preview is not None:
+                color_to_depth_depth_writer = cv2.VideoWriter(
+                    str(output_dir / "color_to_depth_depth_preview.mp4"),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    _frame_fps(depth, options.default_fps),
+                    (color_to_depth_preview.shape[1], color_to_depth_preview.shape[0]),
+                )
+                if not color_to_depth_depth_writer.isOpened():
+                    raise RuntimeError("无法创建 C2D Depth 预览 MP4")
+            if color_to_depth_depth_writer is not None and color_to_depth_preview is not None:
+                color_to_depth_depth_writer.write(color_to_depth_preview)
+
+            if color_to_depth_overlay_writer is None and color_to_depth_overlay is not None:
+                color_to_depth_overlay_writer = cv2.VideoWriter(
+                    str(output_dir / "color_to_depth_overlay.mp4"),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    _frame_fps(depth, options.default_fps),
+                    (color_to_depth_overlay.shape[1], color_to_depth_overlay.shape[0]),
+                )
+                if not color_to_depth_overlay_writer.isOpened():
+                    raise RuntimeError("无法创建 C2D RGB-Depth 叠加 MP4")
+            if color_to_depth_overlay_writer is not None and color_to_depth_overlay is not None:
+                color_to_depth_overlay_writer.write(color_to_depth_overlay)
 
             chunk_name = f"depth_{depth_chunk_index:05d}.npz"
             chunk_offset = len(depth_chunk)
@@ -697,6 +861,7 @@ def extract_bag(
             "options": asdict(options),
             "calibration": calibration,
             "spatial_alignment": spatial_alignment,
+            "color_to_depth_alignment": color_to_depth_alignment,
         }
         manifest_path.write_text(json.dumps(failure, ensure_ascii=False, indent=2), encoding="utf-8")
         raise
@@ -709,6 +874,12 @@ def extract_bag(
             depth_writer.release()
         if overlay_writer is not None:
             overlay_writer.release()
+        if color_to_depth_rgb_writer is not None:
+            color_to_depth_rgb_writer.release()
+        if color_to_depth_depth_writer is not None:
+            color_to_depth_depth_writer.release()
+        if color_to_depth_overlay_writer is not None:
+            color_to_depth_overlay_writer.release()
         if pipeline is not None:
             try:
                 pipeline.stop()
@@ -771,11 +942,33 @@ def extract_bag(
             "rgb_depth_overlay": (
                 "rgb_depth_overlay.mp4" if overlay_writer is not None else None
             ),
+            "color_to_depth_rgb": (
+                "color_to_depth_rgb.mp4"
+                if color_to_depth_rgb_writer is not None
+                else None
+            ),
+            "color_to_depth_depth_preview": (
+                "color_to_depth_depth_preview.mp4"
+                if color_to_depth_depth_writer is not None
+                else None
+            ),
+            "color_to_depth_overlay": (
+                "color_to_depth_overlay.mp4"
+                if color_to_depth_overlay_writer is not None
+                else None
+            ),
             "depth_directory": "depth",
         },
         "options": asdict(options),
         "calibration": calibration,
         "spatial_alignment": spatial_alignment,
+        "color_to_depth_alignment": color_to_depth_alignment,
+        "depth_visualization": {
+            "colormap": "TURBO",
+            "normalization": "logarithmic",
+            "min_depth_mm": options.min_depth_mm,
+            "max_depth_mm": options.max_depth_mm,
+        },
     }
 
     # 添加批次信息（如果有）

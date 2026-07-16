@@ -11,7 +11,9 @@ from program.batch_config import (
 )
 from program.extractor import (
     ExtractOptions,
+    _depth_colormap,
     _merge_sdk_calibration,
+    _prepare_color_to_depth_frames,
     extract_many,
     output_directory_for_bag,
 )
@@ -103,6 +105,62 @@ class ExtractorTest(unittest.TestCase):
         self.assertGreater(options.max_depth_mm, options.min_depth_mm)
         self.assertGreater(options.max_match_delta_ms, 0)
         self.assertTrue(options.write_rgb_depth_overlay)
+        self.assertFalse(options.write_color_to_depth)
+
+    def test_mjpg_is_converted_before_color_to_depth_alignment(self) -> None:
+        mjpg, rgb = object(), object()
+        converted = object()
+
+        class FrameSet:
+            def __init__(self) -> None:
+                self.pushed = None
+
+            def push_frame(self, frame) -> None:
+                self.pushed = frame
+
+            def get_color_frame(self):
+                return SimpleNamespace(get_format=lambda: rgb)
+
+        frames = FrameSet()
+        color = SimpleNamespace(get_format=lambda: mjpg)
+        converter = SimpleNamespace(
+            set_format_convert_format=lambda value: setattr(converter, "target", value),
+            process=lambda frame: converted,
+        )
+        sdk = {
+            "OBFormat": SimpleNamespace(MJPG=mjpg, RGB=rgb),
+            "OBConvertFormat": SimpleNamespace(MJPG_TO_RGB888="mjpg-to-rgb"),
+        }
+
+        result, conversion = _prepare_color_to_depth_frames(
+            frames,
+            color,
+            sdk,
+            converter,
+        )
+
+        self.assertIs(result, frames)
+        self.assertIs(frames.pushed, converted)
+        self.assertEqual(converter.target, "mjpg-to-rgb")
+        self.assertEqual(conversion, "MJPG_TO_RGB888")
+
+    def test_depth_colormap_uses_distinct_colors_and_masks_zero(self) -> None:
+        import cv2
+        import numpy as np
+
+        depth = np.asarray([[0, 200, 1000, 4000]], dtype=np.uint16)
+        preview, valid = _depth_colormap(
+            depth,
+            1.0,
+            20.0,
+            5000.0,
+            cv2,
+            np,
+        )
+
+        self.assertEqual(preview[0, 0].tolist(), [0, 0, 0])
+        self.assertFalse(bool(valid[0, 0]))
+        self.assertEqual(len(np.unique(preview[0, 1:], axis=0)), 3)
 
     def test_sdk_calibration_merge_writes_complete_extrinsic(self) -> None:
         intrinsic = SimpleNamespace(

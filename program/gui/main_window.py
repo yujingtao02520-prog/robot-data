@@ -8,6 +8,7 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -183,6 +184,20 @@ class MainWindow(QMainWindow):
         self.delta_spin.setValue(50)
         self.delta_spin.setSuffix(" ms")
         form.addRow("最大匹配误差", self.delta_spin)
+
+        self.d2c_check = QCheckBox(
+            "Depth→Color：深度对齐到 1920×1080 RGB，并生成叠加视频",
+            root,
+        )
+        self.d2c_check.setChecked(True)
+        form.addRow("D2C 对齐", self.d2c_check)
+
+        self.c2d_check = QCheckBox(
+            "Color→Depth：RGB 对齐到 640×576 Depth，并生成 RGB、Depth 和叠加视频",
+            root,
+        )
+        self.c2d_check.setChecked(False)
+        form.addRow("C2D 对齐", self.c2d_check)
         layout.addLayout(form)
 
         action_row = QHBoxLayout()
@@ -299,6 +314,8 @@ class MainWindow(QMainWindow):
             self.output_edit,
             self.chunk_spin,
             self.delta_spin,
+            self.d2c_check,
+            self.c2d_check,
             self.start_button,
             self.bag_list,
         ):
@@ -320,6 +337,12 @@ class MainWindow(QMainWindow):
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             return False
         if data.get("status") != "succeeded":
+            return False
+        outputs = data.get("outputs") or {}
+        options = self.batch_config.extraction_options
+        if options.write_rgb_depth_overlay and not outputs.get("rgb_depth_overlay"):
+            return False
+        if options.write_color_to_depth and not outputs.get("color_to_depth_overlay"):
             return False
         input_bag = data.get("input_bag")
         if not input_bag:
@@ -346,6 +369,12 @@ class MainWindow(QMainWindow):
                 "\n".join(config_errors),
             )
             return
+        options = self.batch_config.extraction_options
+        options.depth_chunk_frames = self.chunk_spin.value()
+        options.max_match_delta_ms = float(self.delta_spin.value())
+        options.write_rgb_depth_overlay = self.d2c_check.isChecked()
+        options.write_color_to_depth = self.c2d_check.isChecked()
+
         output_text = self.output_edit.text().strip()
         if not output_text:
             QMessageBox.warning(self, "没有输出目录", "请选择输出目录。")
@@ -484,6 +513,8 @@ class MainWindow(QMainWindow):
             opts = self.batch_config.extraction_options
             self.chunk_spin.setValue(opts.depth_chunk_frames)
             self.delta_spin.setValue(int(opts.max_match_delta_ms))
+            self.d2c_check.setChecked(opts.write_rgb_depth_overlay)
+            self.c2d_check.setChecked(opts.write_color_to_depth)
 
     def _on_finished(self) -> None:
         self._set_running(False)

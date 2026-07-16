@@ -110,3 +110,17 @@ timestamp_us = data["timestamp_us"]
 生成叠加预览。对齐会产生空洞和视场裁切，因此叠加视频只用于质量检查，
 不能替代原始 `uint16` Depth。若不需要叠加，可在 CLI 使用
 `--no-rgb-depth-overlay`，或在批次配置的“提取选项”中关闭空间对齐。
+
+
+### Color→Depth 对齐效果
+
+如需比较 Color→Depth 效果，可增加 `--color-to-depth`。该选项使用与
+`orbbec_rgbd_pipeline` 默认方向相同的 SDK `AlignFilter(DEPTH_STREAM)`，输出：
+
+- `color_to_depth_rgb.mp4`：重投影到 Depth 网格的低分辨率 RGB；
+- `color_to_depth_depth_preview.mp4`：同一 Depth 网格的彩色深度预览；
+- `color_to_depth_overlay.mp4`：两者的半透明叠加。
+
+当前 Bag 的彩色流为 MJPG，而 SDK 不能直接对 MJPG 执行 C2D。因此提取器会先用
+SDK `FormatConvertFilter(MJPG_TO_RGB888)` 解压彩色帧，再交给
+`AlignFilter(DEPTH_STREAM)` 配准。该选项默认关闭，以免在常规批量导出时增加计算量。

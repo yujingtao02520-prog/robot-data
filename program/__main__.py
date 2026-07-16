@@ -19,6 +19,11 @@ def _parser() -> argparse.ArgumentParser:
     extract.add_argument("--no-rgb-video", action="store_true")
     extract.add_argument("--no-depth-preview", action="store_true")
     extract.add_argument("--no-rgb-depth-overlay", action="store_true")
+    extract.add_argument(
+        "--color-to-depth",
+        action="store_true",
+        help="使用 AlignFilter(DEPTH_STREAM) 生成低分辨率 C2D RGB、Depth 和叠加视频",
+    )
     subparsers.add_parser("gui", help="启动 PyQt6 可视化界面")
     return parser
 
@@ -34,6 +39,7 @@ def main() -> int:
         write_rgb_video=not args.no_rgb_video,
         write_depth_preview=not args.no_depth_preview,
         write_rgb_depth_overlay=not args.no_rgb_depth_overlay,
+        write_color_to_depth=args.color_to_depth,
         depth_chunk_frames=args.depth_chunk_frames,
         max_match_delta_ms=args.max_match_delta_ms,
         max_frames=args.max_frames,

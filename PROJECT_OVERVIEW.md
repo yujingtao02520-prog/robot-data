@@ -33,7 +33,7 @@
 | 单次回放同步提取 RGB + Depth | ✅ | 5/6 bag 成功，平均 ~2890 帧/袋 |
 | RGB 视频导出 (`rgb.mp4`) | ✅ | 1920×1080 |
 | 原始 Depth 无损分块 (`depth/*.npz`) | ✅ | 640×576 `uint16`，逐帧 `depth_scale` |
-| Depth 伪彩预览 (`depth_preview.mp4`) | ✅ | JET colormap，范围 20–5000 mm |
+| Depth 伪彩预览 (`depth_preview.mp4`) | ✅ | TURBO 色带 + 对数深度映射，范围 20–5000 mm |
 | RGB+Aligned Depth 叠加 (`rgb_depth_overlay.mp4`) | ✅ | SDK AlignFilter D2C，输出 1920×1080 |
 | 逐帧时间匹配表 (`rgb_depth_matches.csv`) | ✅ | 12 列，含双方时间戳与 `delta_us` |
 | 完整 manifest 与质量统计 (`manifest.json`) | ✅ | 含时间匹配、标定与空间对齐状态 |
