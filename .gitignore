@@ -9,6 +9,7 @@ __pycache__/
 # Original data and processing outputs
 original data/
 out put/
+data/
 intermediate/
 parsed data/
 reports/
