@@ -22,7 +22,7 @@
 - RGB 视频：从连续 JPEG 序列生成 1920×1080 H.264，默认使用 NVENC；
 - 标定：从 `Pipeline.get_camera_param()` 提取内参、畸变和 Depth→Color 外参 R/T。
 
-新结果不生成 Depth 伪彩视频、RGB/Depth overlay 或 Color→Depth 输出。
+新结果不生成 Depth 伪彩视频、RGB/Depth overlay 文件或 Color→Depth 输出。
 
 ## 使用
 
@@ -71,6 +71,10 @@ with np.load("depth/aligned_depth_00000.npz") as chunk:
 ```
 
 毫米深度为 `depth_raw * depth_scale_mm`。无效、遮挡或 RGB 视场外像素为 0。
+
+## 数据查看中的动态叠加
+
+“数据查看”页以 RGB、动态 Overlay、RGB 视频三栏展示，并直接读取已有的 `rgb/frame_*.jpg` 和 `depth/aligned_depth_*.npz`，按 `frame_index` 动态生成 D2C Overlay。有效 Depth 使用 TURBO 对数伪彩以 45% 透明度覆盖，Depth=0 区域保留 RGB。该功能只读，不会创建新的 overlay 文件，也不需要重新解析 Bag。
 
 ## 并行结构
 

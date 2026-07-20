@@ -1,6 +1,6 @@
 # 机器人 RGB-D 数据处理 Pipeline：当前实现
 
-> 更新日期：2026-07-16。当前视频产物已经从 Depth 伪彩改为 RGB 视频。
+> 更新日期：2026-07-20。数据查看页支持从已有 RGB/Depth 输出动态生成对齐叠加。
 
 ## 1. 当前输出目标
 
@@ -13,7 +13,7 @@
 - RGB、Depth 内参、畸变和 Depth→Color 外参；
 - 完整性、性能和输出路径 manifest。
 
-不再生成 Depth 伪彩视频、RGB/Depth overlay 或 C2D 低分辨率 RGB。
+不再生成 Depth 伪彩视频、RGB/Depth Overlay 文件或 C2D 低分辨率 RGB。
 
 ## 2. 数据流
 
@@ -74,6 +74,8 @@ JPEG 序列
   -> h264_nvenc，preset p1
   -> rgb.mp4
 ```
+
+数据查看页以 RGB、动态 Overlay、RGB 视频三栏展示，并在用户选择帧时，按 `frame_index` 懒加载已有 aligned Depth NPZ，并与对应 RGB JPEG 动态混合；这一过程只读，不影响导出性能，也不产生额外目录。
 
 因此：
 
@@ -178,7 +180,7 @@ performance.rgb_video_seconds
 | `program/batch_config.py` | 批次配置和默认选项 |
 | `program/gui/main_window.py` | 数据解析界面 |
 | `program/gui/batch_config_dialog.py` | 压缩、倍率和并发配置 |
-| `program/gui/data_viewer/viewer_page.py` | JPEG 与 RGB 视频查看 |
+| `program/gui/data_viewer/viewer_page.py` | RGB JPEG、aligned Depth 动态 Overlay 与 RGB 视频查看 |
 | `tools/benchmark_d2c.py` | 全量倍率、并发和逐文件完整性验证 |
 
 ## 12. 当前边界

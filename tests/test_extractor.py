@@ -73,6 +73,22 @@ class ExtractorTest(unittest.TestCase):
         )
         self.assertEqual(config.batch_id, "湖嗦_出餐工位_2026-07-09")
 
+    def test_workstation_is_optional_and_uses_explicit_output_placeholder(self) -> None:
+        bag = Path("/raw/camera_1_rgb_depth_001.bag")
+        metadata = BatchMetadata(
+            store_name="茶百道",
+            location_code="",
+            collection_date="2026-07-18",
+        )
+        config = BatchConfig(metadata=metadata)
+
+        self.assertEqual(metadata.validate(), [])
+        self.assertEqual(config.batch_id, "茶百道_未指定工位_2026-07-18")
+        self.assertEqual(
+            output_directory_for_bag(bag, Path("/out"), config),
+            Path("/out/茶百道_未指定工位/2026-07-18/camera_1_rgb_depth_001"),
+        )
+
     def test_extract_many_reports_each_completed_bag(self) -> None:
         completed: list[tuple[Path, int]] = []
         manifests = [
@@ -204,6 +220,61 @@ class ExtractorTest(unittest.TestCase):
             )
             self.assertEqual(mode, "mjpg_passthrough")
             self.assertEqual(target.read_bytes(), payload)
+
+    def test_mjpg_padding_after_eoi_is_trimmed_without_reencoding(self) -> None:
+        import cv2
+        import numpy as np
+
+        mjpg = object()
+        ok, encoded = cv2.imencode(
+            ".jpg",
+            np.full((8, 12, 3), 127, dtype=np.uint8),
+        )
+        self.assertTrue(ok)
+        jpeg = encoded.tobytes()
+        frame = SimpleNamespace(
+            get_format=lambda: mjpg,
+            get_data=lambda: jpeg + b"\x00" * 32,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "frame_000000.jpg"
+            mode = _write_color_jpeg(
+                frame,
+                target,
+                cv2=cv2,
+                np=np,
+                ob_format=SimpleNamespace(MJPG=mjpg),
+            )
+            self.assertEqual(mode, "mjpg_passthrough_trimmed")
+            self.assertEqual(target.read_bytes(), jpeg)
+
+    def test_mjpg_missing_markers_is_decoded_and_reencoded(self) -> None:
+        import cv2
+        import numpy as np
+
+        mjpg = object()
+        image = np.zeros((8, 12, 3), dtype=np.uint8)
+        image[:, :, 1] = 200
+        ok, encoded = cv2.imencode(".jpg", image)
+        self.assertTrue(ok)
+        jpeg_without_markers = encoded.tobytes()[2:-2]
+        frame = SimpleNamespace(
+            get_format=lambda: mjpg,
+            get_data=lambda: jpeg_without_markers,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "frame_000000.jpg"
+            mode = _write_color_jpeg(
+                frame,
+                target,
+                cv2=cv2,
+                np=np,
+                ob_format=SimpleNamespace(MJPG=mjpg),
+            )
+            recovered = cv2.imread(str(target), cv2.IMREAD_COLOR)
+            self.assertEqual(mode, "mjpg_marker_recovery_q95")
+            self.assertIsNotNone(recovered)
+            self.assertEqual(recovered.shape, image.shape)
 
     def test_integrity_metrics_detect_gaps(self) -> None:
         import numpy as np

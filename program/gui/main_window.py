@@ -147,9 +147,12 @@ class MainWindow(QMainWindow):
         self.clear_button = QPushButton("清空", root)
         self.clear_button.clicked.connect(lambda: self.bag_list.clear())
         row.addWidget(self.clear_button)
-        self.batch_config_button = QPushButton("选择商铺 / 工位 / 日期…", root)
+        self.batch_config_button = QPushButton("配置批次（可选）…", root)
         self.batch_config_button.clicked.connect(self._open_batch_config)
         row.addWidget(self.batch_config_button)
+        self.clear_batch_button = QPushButton("不指定批次", root)
+        self.clear_batch_button.clicked.connect(self._clear_batch_config)
+        row.addWidget(self.clear_batch_button)
         row.addStretch(1)
         layout.addLayout(row)
 
@@ -158,7 +161,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.bag_list)
 
         # 批次信息显示区域
-        self.batch_info_label = QLabel("未配置批次信息", root)
+        self.batch_info_label = QLabel("未指定批次（按 Bag 名归档）", root)
         self.batch_info_label.setObjectName("subtitle")
         self.batch_info_label.setStyleSheet("color: #66717f; font-style: italic;")
         layout.addWidget(self.batch_info_label)
@@ -315,6 +318,7 @@ class MainWindow(QMainWindow):
             self.remove_button,
             self.clear_button,
             self.batch_config_button,
+            self.clear_batch_button,
             self.output_button,
             self.output_edit,
             self.chunk_spin,
@@ -331,8 +335,6 @@ class MainWindow(QMainWindow):
             self.pause_button.setText("暂停")
 
     def _has_succeeded_output(self, bag_path: Path, output_root: Path) -> bool:
-        if self.batch_config is None:
-            return False
         manifest_path = (
             output_directory_for_bag(bag_path, output_root, self.batch_config)
             / "manifest.json"
@@ -348,9 +350,12 @@ class MainWindow(QMainWindow):
             return False
         if not outputs.get("aligned_depth_directory"):
             return False
-        if self.batch_config.extraction_options.write_rgb_video and not outputs.get(
-            "rgb_video"
-        ):
+        write_rgb_video = (
+            self.batch_config.extraction_options.write_rgb_video
+            if self.batch_config is not None
+            else True
+        )
+        if write_rgb_video and not outputs.get("rgb_video"):
             return False
         input_bag = data.get("input_bag")
         if not input_bag:
@@ -362,14 +367,7 @@ class MainWindow(QMainWindow):
         if not bags:
             QMessageBox.warning(self, "没有输入", "请至少选择一个 .bag 文件。")
             return
-        if self.batch_config is None:
-            QMessageBox.warning(
-                self,
-                "缺少批次配置",
-                "请先点击“选择商铺 / 工位 / 日期”，完成输出批次设置。",
-            )
-            return
-        config_errors = self.batch_config.validate()
+        config_errors = self.batch_config.validate() if self.batch_config else []
         if config_errors:
             QMessageBox.warning(
                 self,
@@ -377,11 +375,19 @@ class MainWindow(QMainWindow):
                 "\n".join(config_errors),
             )
             return
-        options = self.batch_config.extraction_options
-        options.depth_chunk_frames = self.chunk_spin.value()
-        options.max_match_delta_ms = float(self.delta_spin.value())
-        options.playback_rate = float(self.playback_rate_combo.currentData())
-        options.bag_workers = self.worker_spin.value()
+        if self.batch_config is not None:
+            options = self.batch_config.extraction_options
+            options.depth_chunk_frames = self.chunk_spin.value()
+            options.max_match_delta_ms = float(self.delta_spin.value())
+            options.playback_rate = float(self.playback_rate_combo.currentData())
+            options.bag_workers = self.worker_spin.value()
+        else:
+            options = ExtractOptions(
+                depth_chunk_frames=self.chunk_spin.value(),
+                max_match_delta_ms=float(self.delta_spin.value()),
+                playback_rate=float(self.playback_rate_combo.currentData()),
+                bag_workers=self.worker_spin.value(),
+            )
 
         output_text = self.output_edit.text().strip()
         if not output_text:
@@ -405,7 +411,6 @@ class MainWindow(QMainWindow):
             self.progress_bar.setValue(100)
             return
 
-        options = self.batch_config.extraction_options
         self._run_total = len(bags)
         self._run_completed = 0
         self.progress_bar.setValue(0)
@@ -488,10 +493,15 @@ class MainWindow(QMainWindow):
             self.batch_config = dialog.get_config()
             self._update_batch_info_display()
 
+    def _clear_batch_config(self) -> None:
+        """关闭批次归档，输出恢复为按 Bag 文件名组织。"""
+        self.batch_config = None
+        self._update_batch_info_display()
+
     def _update_batch_info_display(self) -> None:
         """更新批次信息显示"""
         if not self.batch_config:
-            self.batch_info_label.setText("未配置批次信息")
+            self.batch_info_label.setText("未指定批次（按 Bag 名归档）")
             self.batch_info_label.setStyleSheet("color: #66717f; font-style: italic;")
             return
 
@@ -502,6 +512,8 @@ class MainWindow(QMainWindow):
             info_parts.append(f"📌 {metadata.store_name}")
         if metadata.location_code:
             info_parts.append(f"📍 {metadata.location_code}")
+        elif metadata.store_name:
+            info_parts.append("📍 未指定工位")
         if metadata.collection_date:
             info_parts.append(f"📅 {metadata.collection_date}")
         if metadata.operator:

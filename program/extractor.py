@@ -21,6 +21,9 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING, Iterable
 
+from program.batch_config import UNSPECIFIED_WORKSTATION_NAME
+from program.depth_visualization import depth_colormap as _depth_colormap
+
 
 ProgressCallback = Callable[[str, float | None], None]
 BagCompletedCallback = Callable[[Path, dict[str, Any]], None]
@@ -65,9 +68,12 @@ def batch_directory_parts(
         return "", ""
     metadata = batch_config.metadata
     store = _safe_path_component(metadata.store_name)
-    station = _safe_path_component(metadata.location_code)
+    station = (
+        _safe_path_component(metadata.location_code)
+        or UNSPECIFIED_WORKSTATION_NAME
+    )
     date = _safe_path_component(metadata.collection_date)
-    if not store or not station or not date:
+    if not store or not date:
         return "", ""
     return f"{store}_{station}", date
 
@@ -299,34 +305,6 @@ def _even(image: Any) -> Any:
     return image[: height - height % 2, : width - width % 2]
 
 
-def _depth_colormap(
-    depth_raw: Any,
-    depth_scale: float,
-    min_depth_mm: float,
-    max_depth_mm: float,
-    cv2: Any,
-    np: Any,
-) -> tuple[Any, Any]:
-    depth_mm = depth_raw.astype(np.float32) * depth_scale
-    valid = (
-        (depth_raw > 0)
-        & (depth_mm >= min_depth_mm)
-        & (depth_mm <= max_depth_mm)
-    )
-    visual_min = max(float(min_depth_mm), 1.0)
-    visual_max = max(float(max_depth_mm), visual_min + 1.0)
-    clipped = np.clip(depth_mm, visual_min, visual_max)
-    normalized = (
-        np.log(clipped) - np.log(visual_min)
-    ) / (
-        np.log(visual_max) - np.log(visual_min)
-    )
-    depth_8 = (np.clip(normalized, 0.0, 1.0) * 255.0).astype(np.uint8)
-    preview = cv2.applyColorMap(depth_8, cv2.COLORMAP_TURBO)
-    preview[~valid] = 0
-    return preview, valid
-
-
 def _coerce_options(options: Any | None) -> ExtractOptions:
     if options is None:
         return ExtractOptions()
@@ -495,15 +473,70 @@ def _write_color_jpeg(
     ob_format: Any,
 ) -> str:
     frame_format = frame.get_format()
+    bgr = None
     if frame_format == ob_format.MJPG:
-        payload = bytes(frame.get_data())
-        if not payload.startswith(b"\xff\xd8") or not payload.endswith(b"\xff\xd9"):
-            raise RuntimeError("MJPG 彩色帧不是完整 JPEG 数据")
-        mode = "mjpg_passthrough"
+        raw_payload = bytes(frame.get_data())
+        soi_marker = b"\xff\xd8"
+        eoi_marker = b"\xff\xd9"
+        soi = raw_payload.find(soi_marker)
+        eoi = raw_payload.rfind(eoi_marker)
+
+        if soi >= 0 and eoi >= soi + len(soi_marker):
+            # Some playback devices expose the whole fixed-size MJPG buffer,
+            # including zero padding after EOI (Gemini 335 is one example).
+            # Keep the encoded JPEG bytes losslessly and discard only bytes
+            # outside the JPEG marker range.
+            payload = raw_payload[soi : eoi + len(eoi_marker)]
+            mode = (
+                "mjpg_passthrough"
+                if soi == 0 and eoi + len(eoi_marker) == len(raw_payload)
+                else "mjpg_passthrough_trimmed"
+            )
+        else:
+            # A truncated recording can lose SOI/EOI while its JPEG body is
+            # still decodable. Try the original buffer first, then conservative
+            # marker repairs. Successful recovery is re-encoded as a canonical
+            # JPEG so downstream readers never receive malformed framing.
+            candidates = [raw_payload]
+            body = raw_payload[soi:] if soi >= 0 else raw_payload.lstrip(b"\x00")
+            repaired = body
+            if not repaired.startswith(soi_marker):
+                repaired = soi_marker + repaired
+            if not repaired.endswith(eoi_marker):
+                repaired += eoi_marker
+            candidates.append(repaired)
+
+            without_padding = body.rstrip(b"\x00")
+            repaired_without_padding = without_padding
+            if not repaired_without_padding.startswith(soi_marker):
+                repaired_without_padding = soi_marker + repaired_without_padding
+            if not repaired_without_padding.endswith(eoi_marker):
+                repaired_without_padding += eoi_marker
+            candidates.append(repaired_without_padding)
+
+            seen: set[bytes] = set()
+            for candidate in candidates:
+                if not candidate or candidate in seen:
+                    continue
+                seen.add(candidate)
+                decoded = cv2.imdecode(
+                    np.frombuffer(candidate, dtype=np.uint8),
+                    cv2.IMREAD_COLOR,
+                )
+                if decoded is not None and decoded.size:
+                    bgr = decoded
+                    break
+            if bgr is None:
+                raise RuntimeError(
+                    "MJPG 彩色帧缺少 JPEG 标记且无法容错解码"
+                )
+            mode = "mjpg_marker_recovery_q95"
     else:
         bgr = _color_to_bgr(frame, cv2, np, ob_format)
         if bgr is None:
             raise RuntimeError(f"无法解码对齐后的 RGB 帧：{frame_format}")
+
+    if bgr is not None:
         ok, encoded = cv2.imencode(
             ".jpg",
             _even(bgr),
@@ -512,7 +545,8 @@ def _write_color_jpeg(
         if not ok:
             raise RuntimeError("无法编码对齐后的 RGB JPEG")
         payload = encoded.tobytes()
-        mode = "jpeg_q95_fallback"
+        if frame_format != ob_format.MJPG:
+            mode = "jpeg_q95_fallback"
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_bytes(payload)
     temporary.replace(path)

@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
 
 from program.batch_config import (
     STORE_WORKSTATION_PRESETS,
+    UNSPECIFIED_WORKSTATION_NAME,
     BatchConfig,
     BatchMetadata,
     ExtractionOptions,
@@ -99,8 +100,13 @@ class BatchConfigDialog(QDialog):
 
         self.location_code_combo = QComboBox()
         self.location_code_combo.addItem("请先选择商铺…", "")
+        self.location_code_combo.setEditable(True)
+        self.location_code_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.location_code_combo.setEnabled(False)
-        layout.addRow("工位*:", self.location_code_combo)
+        self.location_code_combo.setToolTip(
+            "可选择预设工位、直接输入新工位，或选择未指定工位"
+        )
+        layout.addRow("工位（可选）:", self.location_code_combo)
 
         self.operator_edit = QLineEdit()
         self.operator_edit.setPlaceholderText("操作人姓名")
@@ -131,7 +137,7 @@ class BatchConfigDialog(QDialog):
     def _on_store_changed(self, _index: int = -1) -> None:
         """根据商铺选择刷新可用工位。"""
         store_name = self.store_name_combo.currentData() or ""
-        previous_station = self.location_code_combo.currentData() or ""
+        previous_station = self._combo_value(self.location_code_combo)
         self.location_code_combo.clear()
 
         stations = next(
@@ -147,14 +153,26 @@ class BatchConfigDialog(QDialog):
             self.location_code_combo.setEnabled(False)
             return
 
-        self.location_code_combo.addItem("请选择工位…", "")
+        self.location_code_combo.addItem(UNSPECIFIED_WORKSTATION_NAME, "")
         for station_name in stations:
             self.location_code_combo.addItem(station_name, station_name)
         self.location_code_combo.setEnabled(True)
-
         previous_index = self.location_code_combo.findData(previous_station)
-        if previous_index >= 0:
-            self.location_code_combo.setCurrentIndex(previous_index)
+        self.location_code_combo.setCurrentIndex(max(0, previous_index))
+
+    @staticmethod
+    def _combo_value(combo: QComboBox) -> str:
+        """读取预设项或用户在可编辑下拉框中输入的值。"""
+        text = combo.currentText().strip()
+        index = combo.currentIndex()
+        if combo.isEditable() and (
+            index < 0 or text != combo.itemText(index).strip()
+        ):
+            return text
+        data = combo.currentData()
+        if data is not None:
+            return str(data).strip()
+        return text
 
     @staticmethod
     def _select_or_add_combo_value(combo: QComboBox, value: str) -> None:
@@ -164,6 +182,10 @@ class BatchConfigDialog(QDialog):
             return
         index = combo.findData(value)
         if index < 0:
+            if combo.isEditable():
+                combo.setCurrentIndex(-1)
+                combo.setEditText(value)
+                return
             combo.addItem(f"{value}（已加载配置）", value)
             index = combo.count() - 1
         combo.setCurrentIndex(index)
@@ -383,7 +405,7 @@ class BatchConfigDialog(QDialog):
         # 元数据
         metadata = BatchMetadata(
             store_name=self.store_name_combo.currentData() or "",
-            location_code=self.location_code_combo.currentData() or "",
+            location_code=self._combo_value(self.location_code_combo),
             operator=self.operator_edit.text().strip(),
             operator_id=self.operator_id_edit.text().strip(),
             collection_date=self.collection_date_edit.date().toString("yyyy-MM-dd"),

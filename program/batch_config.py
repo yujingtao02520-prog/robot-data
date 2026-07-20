@@ -21,6 +21,8 @@ STORE_WORKSTATION_PRESETS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("茶百道", ("切水果煮茶",)),
 )
 
+UNSPECIFIED_WORKSTATION_NAME = "未指定工位"
+
 
 @dataclass
 class BatchMetadata:
@@ -50,8 +52,6 @@ class BatchMetadata:
         errors = []
         if not self.store_name:
             errors.append("商铺名称不能为空")
-        if not self.location_code:
-            errors.append("工位 / 位置不能为空")
         if not self.collection_date:
             errors.append("采集日期不能为空")
         else:
@@ -86,7 +86,7 @@ class NamingRule:
 
 @dataclass
 class ExtractionOptions:
-    """固定 D2C 最小输出和并行处理参数。"""
+    """固定 D2C 输出和并行处理参数。"""
     write_rgb_images: bool = True
     write_rgb_video: bool = True
     depth_chunk_frames: int = 30
@@ -135,14 +135,14 @@ class BatchConfig:
         if not self.created_at:
             self.created_at = datetime.now().isoformat()
         if not self.batch_id:
-            # 工位参与批次 ID，避免同一门店、同一天的不同工位被合并。
-            if (
-                self.metadata.store_name
-                and self.metadata.location_code
-                and self.metadata.collection_date
-            ):
+            # 工位参与批次 ID；可选为空，空值以明确占位符归档。
+            if self.metadata.store_name and self.metadata.collection_date:
+                station = (
+                    self.metadata.location_code.strip()
+                    or UNSPECIFIED_WORKSTATION_NAME
+                )
                 self.batch_id = (
-                    f"{self.metadata.store_name}_{self.metadata.location_code}_"
+                    f"{self.metadata.store_name}_{station}_"
                     f"{self.metadata.collection_date}"
                 )
             else:

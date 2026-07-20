@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 
 from program.data_analysis.data_loader import BatchItem, BagItem, DataLoader
 from program.data_analysis.statistics import StatisticsCalculator
+from program.depth_visualization import blend_rgb_depth
 from program.gui.data_viewer.batch_tree_widget import BatchTreeWidget
 from program.gui.data_viewer.tag_editor_dialog import TagEditorDialog
 
@@ -52,6 +53,11 @@ class DataViewerPage(QWidget):
         self._rgb_capture = None
         self._video_capture = None
         self._rgb_files: list[Path] = []
+        self._depth_frame_lookup: dict[int, tuple[Path, int]] = {}
+        self._depth_cache_path: Path | None = None
+        self._depth_cache_raw = None
+        self._depth_cache_scales = None
+        self._depth_preview_error = ""
         self._frame_count = 0
         self._current_frame = 0
         self._preview_fps = 30.0
@@ -140,18 +146,31 @@ class DataViewerPage(QWidget):
         rgb_box.addWidget(self._rgb_view, 1)
         views.addLayout(rgb_box, 0, 0)
 
+        overlay_box = QVBoxLayout()
+        overlay_title = QLabel("D2C RGB-Depth 动态叠加")
+        overlay_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._overlay_view = QLabel("选择一个已解析 Bag")
+        self._overlay_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._overlay_view.setMinimumSize(280, 220)
+        self._overlay_view.setStyleSheet(
+            "background:#111827;color:#94a3b8;border-radius:5px;"
+        )
+        overlay_box.addWidget(overlay_title)
+        overlay_box.addWidget(self._overlay_view, 1)
+        views.addLayout(overlay_box, 0, 1)
+
         video_box = QVBoxLayout()
         video_title = QLabel("RGB NVENC 视频")
         video_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._video_view = QLabel("选择一个已解析 Bag")
         self._video_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._video_view.setMinimumSize(320, 220)
+        self._video_view.setMinimumSize(280, 220)
         self._video_view.setStyleSheet(
             "background:#111827;color:#94a3b8;border-radius:5px;"
         )
         video_box.addWidget(video_title)
         video_box.addWidget(self._video_view, 1)
-        views.addLayout(video_box, 0, 1)
+        views.addLayout(video_box, 0, 2)
         layout.addLayout(views, 1)
 
         controls = QHBoxLayout()
@@ -190,6 +209,11 @@ class DataViewerPage(QWidget):
                 capture.release()
             setattr(self, capture_name, None)
         self._rgb_files = []
+        self._depth_frame_lookup = {}
+        self._depth_cache_path = None
+        self._depth_cache_raw = None
+        self._depth_cache_scales = None
+        self._depth_preview_error = ""
         self._frame_count = 0
         self._current_frame = 0
         self._frame_slider.blockSignals(True)
@@ -197,6 +221,9 @@ class DataViewerPage(QWidget):
         self._frame_slider.setValue(0)
         self._frame_slider.blockSignals(False)
         self._frame_label.setText("0 / 0")
+        self._rgb_view.setText("选择一个已解析 Bag")
+        self._overlay_view.setText("选择一个已解析 Bag")
+        self._video_view.setText("选择一个已解析 Bag")
         for widget in (
             self._previous_button,
             self._play_button,
@@ -206,52 +233,84 @@ class DataViewerPage(QWidget):
             widget.setEnabled(False)
 
     def _load_preview(self, bag_dir: Path) -> None:
+        """建立 RGB/Depth 帧索引；Depth 像素数据在显示时按 chunk 懒加载。"""
         self._release_preview()
         import cv2
+        import numpy as np
 
         rgb_dir = bag_dir / "rgb"
         if rgb_dir.is_dir():
             self._rgb_files = sorted(rgb_dir.glob("frame_*.jpg"))
 
-        # JPEG 用于逐帧检查，rgb.mp4 用于连续视频回放。
         video_path = bag_dir / "rgb.mp4"
-        if not self._rgb_files and video_path.is_file():
-            capture = cv2.VideoCapture(str(video_path))
-            if capture.isOpened():
-                self._rgb_capture = capture
-
         if video_path.is_file():
             capture = cv2.VideoCapture(str(video_path))
             if capture.isOpened():
                 self._video_capture = capture
+            if not self._rgb_files:
+                rgb_capture = cv2.VideoCapture(str(video_path))
+                if rgb_capture.isOpened():
+                    self._rgb_capture = rgb_capture
 
-        counts: list[int] = []
+        depth_dir = bag_dir / "depth"
+        aligned_chunk_paths = sorted(depth_dir.glob("aligned_depth_*.npz"))
+        if not aligned_chunk_paths and any(depth_dir.glob("depth_*.npz")):
+            self._depth_preview_error = (
+                "旧版 Depth NPZ 不是 RGB 对齐网格，无法直接叠加；"
+                "请使用当前 D2C 版本重新解析"
+            )
+        try:
+            for chunk_path in aligned_chunk_paths:
+                with np.load(chunk_path, allow_pickle=False) as chunk:
+                    required = {"depth_raw", "frame_index", "depth_scale_mm"}
+                    if not required.issubset(chunk.files):
+                        missing = sorted(required.difference(chunk.files))
+                        raise KeyError(f"Depth chunk 缺少数组：{missing}")
+                    indices = chunk["frame_index"].copy()
+                    scale_count = int(chunk["depth_scale_mm"].shape[0])
+                if len(indices) != scale_count:
+                    raise ValueError(f"Depth chunk 元数据长度不一致：{chunk_path.name}")
+                for offset, frame_index_value in enumerate(indices):
+                    frame_index = int(frame_index_value)
+                    if frame_index in self._depth_frame_lookup:
+                        raise ValueError(f"Depth frame_index 重复：{frame_index}")
+                    self._depth_frame_lookup[frame_index] = (chunk_path, offset)
+        except (OSError, KeyError, ValueError) as exc:
+            self._depth_frame_lookup = {}
+            self._depth_preview_error = str(exc)
+
         if self._rgb_files:
-            counts.append(len(self._rgb_files))
-        for capture in (self._rgb_capture, self._video_capture):
-            if capture is not None:
-                count = max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
-                if count > 0:
-                    counts.append(count)
+            rgb_count = len(self._rgb_files)
+        elif self._rgb_capture is not None:
+            rgb_count = max(0, int(self._rgb_capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+        else:
+            rgb_count = 0
 
-        if not counts:
-            self._rgb_view.setText("没有 RGB JPEG")
+        if self._video_capture is not None:
+            fps = float(self._video_capture.get(cv2.CAP_PROP_FPS))
+            if fps > 0:
+                self._preview_fps = fps
+
+        if rgb_count <= 0:
+            self._rgb_view.setText("没有 RGB JPEG 或 RGB 视频")
+            self._overlay_view.setText("无法生成动态 Overlay")
             self._video_view.setText("没有 RGB 视频")
             return
 
-        self._frame_count = min(counts)
-        fps_values = [
-            capture.get(cv2.CAP_PROP_FPS)
-            for capture in (self._rgb_capture, self._video_capture)
-            if capture is not None
-        ]
-        self._preview_fps = next(
-            (fps for fps in fps_values if fps and fps > 0),
-            30.0,
-        )
+        if self._depth_frame_lookup:
+            common_count = 0
+            while (
+                common_count < rgb_count
+                and common_count in self._depth_frame_lookup
+            ):
+                common_count += 1
+            self._frame_count = common_count
+        else:
+            self._frame_count = rgb_count
+
         if self._frame_count <= 0:
-            self._rgb_view.setText("RGB 帧数无效")
-            self._video_view.setText("RGB 视频帧数无效")
+            self._rgb_view.setText("RGB/Depth 没有连续公共帧")
+            self._overlay_view.setText("无法生成动态 Overlay")
             return
 
         self._frame_slider.setRange(0, self._frame_count - 1)
@@ -264,16 +323,11 @@ class DataViewerPage(QWidget):
             widget.setEnabled(True)
         self._show_frame(0)
 
-    def _capture_pixmap(self, capture, frame_index: int) -> QPixmap | None:
-        if capture is None:
-            return None
+    @staticmethod
+    def _array_pixmap(frame_bgr) -> QPixmap:
         import cv2
 
-        capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-        ok, frame = capture.read()
-        if not ok or frame is None:
-            return None
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         height, width, channels = rgb.shape
         image = QImage(
             rgb.data,
@@ -284,39 +338,119 @@ class DataViewerPage(QWidget):
         ).copy()
         return QPixmap.fromImage(image)
 
+    def _read_rgb_frame(self, frame_index: int):
+        import cv2
+
+        if self._rgb_files:
+            return cv2.imread(
+                str(self._rgb_files[frame_index]),
+                cv2.IMREAD_COLOR,
+            )
+        if self._rgb_capture is None:
+            return None
+        self._rgb_capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+        ok, frame = self._rgb_capture.read()
+        return frame if ok else None
+
+    def _load_depth_frame(self, frame_index: int):
+        location = self._depth_frame_lookup.get(frame_index)
+        if location is None:
+            return None
+        chunk_path, offset = location
+        try:
+            if self._depth_cache_path != chunk_path:
+                import numpy as np
+
+                with np.load(chunk_path, allow_pickle=False) as chunk:
+                    self._depth_cache_raw = chunk["depth_raw"].copy()
+                    self._depth_cache_scales = chunk["depth_scale_mm"].copy()
+                self._depth_cache_path = chunk_path
+            if (
+                self._depth_cache_raw is None
+                or self._depth_cache_scales is None
+                or offset >= len(self._depth_cache_raw)
+                or offset >= len(self._depth_cache_scales)
+            ):
+                raise IndexError(f"Depth chunk offset 越界：{offset}")
+            return (
+                self._depth_cache_raw[offset],
+                float(self._depth_cache_scales[offset]),
+            )
+        except (OSError, KeyError, ValueError, IndexError) as exc:
+            self._depth_preview_error = str(exc)
+            return None
+
+    @staticmethod
+    def _set_preview_pixmap(label: QLabel, pixmap: QPixmap) -> None:
+        label.setPixmap(
+            pixmap.scaled(
+                label.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+    @staticmethod
+    def _read_capture_frame(capture, frame_index: int):
+        if capture is None:
+            return None
+        import cv2
+
+        capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+        ok, frame = capture.read()
+        return frame if ok else None
+
     def _show_frame(self, frame_index: int) -> None:
         if self._frame_count <= 0:
             return
         frame_index = max(0, min(frame_index, self._frame_count - 1))
         self._current_frame = frame_index
-        if self._rgb_files:
-            rgb_pixmap = QPixmap(str(self._rgb_files[frame_index]))
-            if rgb_pixmap.isNull():
-                rgb_pixmap = None
-        else:
-            rgb_pixmap = self._capture_pixmap(self._rgb_capture, frame_index)
-        video_pixmap = self._capture_pixmap(self._video_capture, frame_index)
+        rgb_bgr = self._read_rgb_frame(frame_index)
 
-        if rgb_pixmap is not None:
-            self._rgb_view.setPixmap(
-                rgb_pixmap.scaled(
-                    self._rgb_view.size(),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+        if rgb_bgr is None:
+            self._rgb_view.setText("无法读取 RGB 帧")
+            self._overlay_view.setText("无法生成动态 Overlay")
         else:
-            self._rgb_view.setText("没有 RGB JPEG")
-        if video_pixmap is not None:
-            self._video_view.setPixmap(
-                video_pixmap.scaled(
-                    self._video_view.size(),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+            self._set_preview_pixmap(
+                self._rgb_view,
+                self._array_pixmap(rgb_bgr),
             )
-        else:
+            depth_frame = self._load_depth_frame(frame_index)
+            if depth_frame is None:
+                message = self._depth_preview_error or "没有对应的 aligned Depth 帧"
+                self._overlay_view.setText(message)
+            else:
+                depth_raw, depth_scale = depth_frame
+                try:
+                    import cv2
+                    import numpy as np
+
+                    overlay_bgr, _valid = blend_rgb_depth(
+                        rgb_bgr,
+                        depth_raw,
+                        depth_scale,
+                        cv2=cv2,
+                        np=np,
+                    )
+                except ValueError as exc:
+                    self._overlay_view.setText(str(exc))
+                else:
+                    self._set_preview_pixmap(
+                        self._overlay_view,
+                        self._array_pixmap(overlay_bgr),
+                    )
+
+        video_bgr = self._read_capture_frame(
+            self._video_capture,
+            frame_index,
+        )
+        if video_bgr is None:
             self._video_view.setText("没有 RGB 视频")
+        else:
+            self._set_preview_pixmap(
+                self._video_view,
+                self._array_pixmap(video_bgr),
+            )
 
         self._frame_slider.blockSignals(True)
         self._frame_slider.setValue(frame_index)
@@ -413,6 +547,7 @@ class DataViewerPage(QWidget):
         self._edit_tags_button.setEnabled(bool(batch.bags))
         self._release_preview()
         self._rgb_view.setText("选择批次中的一个 Bag 预览")
+        self._overlay_view.setText("选择批次中的一个 Bag 预览")
         self._video_view.setText("选择批次中的一个 Bag 预览")
         summary = batch.get_summary()
         rows = [
@@ -445,6 +580,7 @@ class DataViewerPage(QWidget):
             self._release_preview()
             self._detail.setPlainText(f"{title}\n（无 manifest）")
             self._rgb_view.setText("无 manifest")
+            self._overlay_view.setText("无 manifest")
             self._video_view.setText("无 manifest")
             return
 
@@ -489,6 +625,10 @@ class DataViewerPage(QWidget):
             ("RGB JPEG", "✓" if m.has_rgb_images else "✗"),
             ("Aligned Depth NPZ", "✓" if m.has_aligned_depth else "✗"),
             ("RGB 视频", "✓" if m.has_rgb_video else "✗"),
+            (
+                "动态 D2C 叠加",
+                "✓" if m.has_rgb_images and m.has_aligned_depth else "✗",
+            ),
         ]
         if csv_meta:
             rows.append(("CSV 行数", f"{csv_meta.get('row_count', 0):,}"))
