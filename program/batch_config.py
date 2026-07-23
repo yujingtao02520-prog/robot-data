@@ -89,6 +89,7 @@ class ExtractionOptions:
     """固定 D2C 输出和并行处理参数。"""
     write_rgb_images: bool = True
     write_rgb_video: bool = True
+    write_imu: bool = True
     depth_chunk_frames: int = 30
     npz_compression_level: int = 1
     npz_workers: int = 2

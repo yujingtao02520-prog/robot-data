@@ -121,6 +121,7 @@ JPEG 序列
 │   └── ...
 ├── rgb.mp4
 ├── rgb_depth_matches.csv
+├── imu.csv
 ├── camera_intrinsics.json
 └── manifest.json
 ```
@@ -133,13 +134,16 @@ JPEG 序列
 outputs.rgb_directory
 outputs.aligned_depth_directory
 outputs.rgb_video
+outputs.imu_csv
 
 rgb_storage
+imu
 aligned_depth_storage
 rgb_video
 spatial_alignment
 frame_integrity
 performance.rgb_video_seconds
+performance.imu_seconds
 ```
 
 解析器仍识别旧 manifest 的 `depth_preview` 字段，目的是兼容历史结果；新提取不会生成该文件。
@@ -185,7 +189,7 @@ performance.rgb_video_seconds
 
 ## 12. 当前边界
 
-- 暂未导出 IMU、机器人状态、手套数据或 Episode；
+- 相机 IMU 已导出为 `imu.csv`；机器人状态、手套数据和 Episode 暂未导出；
 - D2C 的遮挡空洞和 RGB 视场外零值是几何现象；
 - RGB 视频是有损可视化产物，训练时优先读取 JPEG；
 - 并发性能与目标磁盘、Bag 内容和 GPU 编码能力有关。

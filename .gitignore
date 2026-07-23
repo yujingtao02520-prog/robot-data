@@ -16,6 +16,7 @@ reports/
 
 # Local test data and visualization outputs (keep scripts/docs, skip data)
 data_test/
+tests/camera_1_rgb_depth_010/
 alignment_checks/*.jpg
 
 # Runtime logs and patch leftovers

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QDate, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
@@ -271,8 +272,12 @@ class BatchConfigDialog(QDialog):
         self.delta_spin.setSuffix(" ms")
         layout.addRow("最大匹配误差:", self.delta_spin)
 
+        self.imu_check = QCheckBox("导出 ACCEL + GYRO 到 imu.csv")
+        self.imu_check.setChecked(True)
+        layout.addRow("相机 IMU:", self.imu_check)
+
         output_summary = QLineEdit(
-            "D2C JPEG + aligned Depth NPZ + 1920×1080 RGB NVENC 视频"
+            "D2C JPEG + aligned Depth NPZ + RGB 视频 + 可选 IMU CSV"
         )
         output_summary.setReadOnly(True)
         layout.addRow("固定输出:", output_summary)
@@ -425,6 +430,7 @@ class BatchConfigDialog(QDialog):
             playback_rate=float(self.playback_rate_combo.currentData()),
             bag_workers=self.bag_worker_spin.value(),
             max_match_delta_ms=float(self.delta_spin.value()),
+            write_imu=self.imu_check.isChecked(),
         )
 
         # 创建配置
@@ -470,6 +476,7 @@ class BatchConfigDialog(QDialog):
                 self.playback_rate_combo.setCurrentIndex(rate_index)
             self.bag_worker_spin.setValue(options.bag_workers)
             self.delta_spin.setValue(int(options.max_match_delta_ms))
+            self.imu_check.setChecked(bool(options.write_imu))
 
     def _on_ok(self) -> None:
         """确定按钮事件"""

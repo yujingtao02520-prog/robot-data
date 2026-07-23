@@ -37,6 +37,7 @@ def _parser() -> argparse.ArgumentParser:
     extract.add_argument("--max-frames", type=int, default=None, help="仅处理前 N 对帧，用于测试")
     extract.add_argument("--no-rgb-images", action="store_true")
     extract.add_argument("--no-rgb-video", action="store_true")
+    extract.add_argument("--no-imu", action="store_true", help="不导出 ACCEL/GYRO 到 imu.csv")
     subparsers.add_parser("gui", help="启动 PyQt6 可视化界面")
     return parser
 
@@ -51,6 +52,7 @@ def main() -> int:
     options = ExtractOptions(
         write_rgb_images=not args.no_rgb_images,
         write_rgb_video=not args.no_rgb_video,
+        write_imu=not args.no_imu,
         depth_chunk_frames=args.depth_chunk_frames,
         npz_compression_level=args.npz_compression_level,
         npz_workers=args.npz_workers,

@@ -17,6 +17,7 @@
   },
   "extraction_options": {
     "write_rgb_video": true,
+    "write_imu": true,
     "write_depth_preview": true,
     "write_rgb_depth_overlay": true,
     "depth_chunk_frames": 120,

@@ -8,6 +8,7 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -200,8 +201,12 @@ class MainWindow(QMainWindow):
         self.worker_spin.setSuffix(" 个进程")
         form.addRow("Bag 并发", self.worker_spin)
 
+        self.imu_check = QCheckBox("导出 ACCEL + GYRO 到 imu.csv", root)
+        self.imu_check.setChecked(True)
+        form.addRow("相机 IMU", self.imu_check)
+
         d2c_summary = QLabel(
-            "固定 D2C：JPEG + 1920×1080 aligned Depth NPZ + 1920×1080 RGB NVENC 视频",
+            "固定 D2C：JPEG + aligned Depth NPZ + RGB 视频；可附加完整 IMU CSV",
             root,
         )
         d2c_summary.setWordWrap(True)
@@ -325,6 +330,7 @@ class MainWindow(QMainWindow):
             self.delta_spin,
             self.playback_rate_combo,
             self.worker_spin,
+            self.imu_check,
             self.start_button,
             self.bag_list,
         ):
@@ -357,6 +363,9 @@ class MainWindow(QMainWindow):
         )
         if write_rgb_video and not outputs.get("rgb_video"):
             return False
+        write_imu = self.imu_check.isChecked()
+        if write_imu and not outputs.get("imu_csv"):
+            return False
         input_bag = data.get("input_bag")
         if not input_bag:
             return False
@@ -381,12 +390,14 @@ class MainWindow(QMainWindow):
             options.max_match_delta_ms = float(self.delta_spin.value())
             options.playback_rate = float(self.playback_rate_combo.currentData())
             options.bag_workers = self.worker_spin.value()
+            options.write_imu = self.imu_check.isChecked()
         else:
             options = ExtractOptions(
                 depth_chunk_frames=self.chunk_spin.value(),
                 max_match_delta_ms=float(self.delta_spin.value()),
                 playback_rate=float(self.playback_rate_combo.currentData()),
                 bag_workers=self.worker_spin.value(),
+                write_imu=self.imu_check.isChecked(),
             )
 
         output_text = self.output_edit.text().strip()
@@ -537,6 +548,7 @@ class MainWindow(QMainWindow):
             if rate_index >= 0:
                 self.playback_rate_combo.setCurrentIndex(rate_index)
             self.worker_spin.setValue(int(opts.bag_workers))
+            self.imu_check.setChecked(bool(opts.write_imu))
 
     def _on_finished(self) -> None:
         self._set_running(False)

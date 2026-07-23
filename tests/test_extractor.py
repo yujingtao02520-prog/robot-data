@@ -17,6 +17,7 @@ from program.extractor import (
     _AsyncDepthChunkWriter,
     _DepthChunkResult,
     _depth_colormap,
+    _export_main_task_imu,
     _merge_sdk_calibration,
     _sequence_integrity,
     _timestamp_integrity,
@@ -134,6 +135,42 @@ class ExtractorTest(unittest.TestCase):
         self.assertEqual((options.video_width, options.video_height), (1920, 1080))
         self.assertTrue(options.write_rgb_images)
         self.assertTrue(options.write_rgb_video)
+        self.assertTrue(options.write_imu)
+
+    def test_main_task_imu_uses_stable_filename_and_records_stream_metadata(self) -> None:
+        exported = {
+            "output_path": "/out/a/imu.csv",
+            "accel_count": 400,
+            "gyro_count": 400,
+            "accel_rate_hz": 200.1,
+            "gyro_rate_hz": 199.9,
+            "accel_nominal_rate": "OB_SAMPLE_RATE_200_HZ",
+            "gyro_nominal_rate": "OB_SAMPLE_RATE_200_HZ",
+            "csv_fields": ["timestamp_us", "type", "x", "y", "z"],
+            "units": {"accel_xyz": "m/s^2", "gyro_xyz": "rad/s"},
+        }
+        cancel_event = threading.Event()
+        pause_event = threading.Event()
+        with patch(
+            "tools.imu_exporter.exporter.export_bag_imu",
+            return_value=exported,
+        ) as mocked_export:
+            result = _export_main_task_imu(
+                Path("/raw/a.bag"),
+                Path("/out/a"),
+                ExtractOptions(playback_rate=4.0),
+                cancel_event=cancel_event,
+                pause_event=pause_event,
+            )
+
+        kwargs = mocked_export.call_args.kwargs
+        self.assertEqual(kwargs["output_name"], "imu.csv")
+        self.assertEqual(kwargs["playback_rate"], 4.0)
+        self.assertIs(kwargs["cancel_event"], cancel_event)
+        self.assertIs(kwargs["pause_event"], pause_event)
+        self.assertEqual(result["path"], "imu.csv")
+        self.assertEqual(result["accel"]["count"], 400)
+        self.assertEqual(result["gyro"]["empirical_rate_hz"], 199.9)
 
     def test_async_writer_reaps_completed_chunks_without_backpressure(self) -> None:
         import numpy as np

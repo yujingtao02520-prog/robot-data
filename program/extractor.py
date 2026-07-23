@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 class ExtractOptions:
     write_rgb_images: bool = True
     write_rgb_video: bool = True
+    write_imu: bool = True
     depth_chunk_frames: int = 30
     npz_compression_level: int = 1
     npz_workers: int = 2
@@ -316,6 +317,54 @@ def _coerce_options(options: Any | None) -> ExtractOptions:
         if hasattr(options, field.name)
     }
     return ExtractOptions(**values)
+
+
+def _export_main_task_imu(
+    bag_path: Path,
+    output_dir: Path,
+    options: ExtractOptions,
+    *,
+    progress: ProgressCallback | None = None,
+    cancel_event: Any | None = None,
+    pause_event: Any | None = None,
+) -> dict[str, Any]:
+    """独立回放 IMU 流，避免高频样本被 RGB-D 的 30 Hz 聚合节流。"""
+    from tools.imu_exporter.exporter import export_bag_imu
+
+    started = time.perf_counter()
+    result = export_bag_imu(
+        bag_path,
+        output_dir=output_dir,
+        output_name="imu.csv",
+        export_accel=True,
+        export_gyro=True,
+        playback_rate=options.playback_rate,
+        progress=(
+            (lambda message: progress(f"IMU：{message}", None))
+            if progress is not None
+            else None
+        ),
+        cancel_event=cancel_event,
+        pause_event=pause_event,
+    )
+    return {
+        "path": Path(result["output_path"]).name,
+        "format": "CSV",
+        "layout": "combined_accel_gyro_rows",
+        "elapsed_seconds": round(time.perf_counter() - started, 3),
+        "csv_fields": result["csv_fields"],
+        "units": result["units"],
+        "accel": {
+            "count": result["accel_count"],
+            "nominal_rate": result["accel_nominal_rate"],
+            "empirical_rate_hz": result["accel_rate_hz"],
+        },
+        "gyro": {
+            "count": result["gyro_count"],
+            "nominal_rate": result["gyro_nominal_rate"],
+            "empirical_rate_hz": result["gyro_rate_hz"],
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -742,6 +791,7 @@ def extract_bag(
                 if child.is_file() or child.is_symlink():
                     child.unlink()
         directory.mkdir(parents=True, exist_ok=True)
+    (output_dir / "imu.csv").unlink(missing_ok=True)
     for legacy_name in (
         "depth_preview.mp4",
         "rgb.mp4",
@@ -769,6 +819,7 @@ def extract_bag(
     extraction_started = time.perf_counter()
     extraction_seconds = 0.0
     video_metadata: dict[str, Any] | None = None
+    imu_metadata: dict[str, Any] | None = None
     duration_ms = 0
     frame_count = 0
     rejected_count = 0
@@ -1080,6 +1131,17 @@ def extract_bag(
         if frame_count == 0:
             raise RuntimeError("没有提取到匹配的 D2C RGB-D 帧")
 
+        if options.write_imu:
+            report("正在独立回放 Bag 导出完整 IMU", None)
+            imu_metadata = _export_main_task_imu(
+                bag_path,
+                output_dir,
+                options,
+                progress=progress,
+                cancel_event=cancel_event,
+                pause_event=pause_event,
+            )
+
         if options.write_rgb_video:
             report("正在使用 NVENC 生成独立 RGB 视频", None)
             video_metadata = _write_rgb_video(
@@ -1224,6 +1286,11 @@ def extract_bag(
                 if video_metadata is not None
                 else None
             ),
+            "imu_csv": (
+                imu_metadata["path"]
+                if imu_metadata is not None
+                else None
+            ),
         },
         "rgb_storage": {
             "format": "JPEG",
@@ -1253,6 +1320,7 @@ def extract_bag(
             ],
         },
         "rgb_video": video_metadata,
+        "imu": imu_metadata,
         "options": asdict(options),
         "calibration": calibration,
         "spatial_alignment": {
@@ -1276,6 +1344,11 @@ def extract_bag(
             "rgb_video_seconds": (
                 video_metadata["elapsed_seconds"]
                 if video_metadata is not None
+                else 0.0
+            ),
+            "imu_seconds": (
+                imu_metadata["elapsed_seconds"]
+                if imu_metadata is not None
                 else 0.0
             ),
             "total_seconds": round(elapsed_seconds, 3),
@@ -1302,8 +1375,12 @@ def extract_bag(
     if batch_info:
         manifest["batch_info"] = batch_info
     _write_json_atomic(manifest_path, manifest)
+    imu_summary = ""
+    if imu_metadata is not None:
+        imu_rows = imu_metadata["accel"]["count"] + imu_metadata["gyro"]["count"]
+        imu_summary = f"，{imu_rows} 条 IMU"
     report(
-        f"完成：{bag_path.name}，共 {frame_count} 对 D2C RGB-D 帧",
+        f"完成：{bag_path.name}，共 {frame_count} 对 D2C RGB-D 帧{imu_summary}",
         1.0,
     )
     return manifest

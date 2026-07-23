@@ -12,6 +12,7 @@
 │   └── ...
 ├── rgb.mp4
 ├── rgb_depth_matches.csv
+├── imu.csv
 ├── camera_intrinsics.json
 └── manifest.json
 ```
@@ -20,6 +21,7 @@
 - Aligned Depth：`AlignFilter(COLOR_STREAM)` 输出 RGB 坐标系下的 1920×1080 `uint16`；
 - NPZ：默认每 30 帧一块，Deflate level 1，两个异步压缩线程；
 - RGB 视频：从连续 JPEG 序列生成 1920×1080 H.264，默认使用 NVENC；
+- IMU：独立回放 ACCEL/GYRO 流并合并写入 `imu.csv`，避免被 30 Hz RGB-D 聚合节流；
 - 标定：从 `Pipeline.get_camera_param()` 提取内参、畸变和 Depth→Color 外参 R/T。
 
 新结果不生成 Depth 伪彩视频、RGB/Depth overlay 文件或 Color→Depth 输出。
@@ -55,7 +57,23 @@ python -m program extract INPUT.bag \
 - `--video-encoder`：默认 `h264_nvenc`；
 - `--no-rgb-video`：不生成 `rgb.mp4`；
 - `--no-rgb-images`：不写 JPEG；生成 RGB 视频时不能关闭 JPEG；
-- `--max-frames`：只用于测试的帧数上限。
+- `--no-imu`：不生成 `imu.csv`（默认导出）；
+- `--max-frames`：只用于测试的 RGB-D 帧数上限；IMU 启用时仍导出完整 Bag 的 IMU。
+
+## IMU CSV 内容
+
+`imu.csv` 合并保存加速度计和陀螺仪样本：
+
+```text
+timestamp_us,system_timestamp_us,type,x,y,z,temperature,frame_index
+```
+
+- `type=accel` 时，`x/y/z` 单位为 `m/s²`；
+- `type=gyro` 时，`x/y/z` 单位为 `rad/s`；
+- 两个时间戳的单位均为微秒，`temperature` 为摄氏度；
+- `manifest.json` 的 `imu.accel` 和 `imu.gyro` 记录样本数、名义采样率和按设备时间戳计算的经验采样率。
+
+如果 Bag 缺少 ACCEL 或 GYRO 流，启用了 IMU 的主任务会明确失败并在 manifest 中记录错误；可用 `--no-imu` 或 GUI 取消勾选后仅提取 RGB-D。
 
 ## NPZ 内容
 
@@ -78,4 +96,4 @@ with np.load("depth/aligned_depth_00000.npz") as chunk:
 
 ## 并行结构
 
-每个 Bag 在独立 spawn 进程中创建 SDK Pipeline。进程内部使用线程池异步压缩 NPZ，提交新 chunk 前先回收已完成 Future，只有队列真正满时才暂停回放。RGB 视频在 Bag 数据写完后由 FFmpeg/NVENC 从 JPEG 序列生成。
+每个 Bag 在独立 spawn 进程中创建 SDK Pipeline。进程内部使用线程池异步压缩 NPZ，提交新 chunk 前先回收已完成 Future，只有队列真正满时才暂停回放。RGB-D Pipeline 关闭后，IMU 使用 `ANY_SITUATION` 模式独立回放；RGB 视频再由 FFmpeg/NVENC 从 JPEG 序列生成。
