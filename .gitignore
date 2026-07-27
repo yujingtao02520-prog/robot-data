@@ -9,6 +9,7 @@ __pycache__/
 # Original data and processing outputs
 original data/
 out put/
+data restore/
 data/
 intermediate/
 parsed data/
@@ -18,6 +19,8 @@ reports/
 data_test/
 tests/camera_1_rgb_depth_010/
 alignment_checks/*.jpg
+alignment_checks/performance_runs/
+alignment_checks/workflow_experiment/
 
 # Runtime logs and patch leftovers
 Log/

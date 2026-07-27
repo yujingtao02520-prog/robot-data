@@ -110,6 +110,7 @@ def export_bag_imu(
     export_gyro: bool = True,
     playback_rate: float = 1.0,
     progress: Callable[[str], None] | None = None,
+    progress_detail: Callable[[str, float | None], None] | None = None,
     cancel_event: Any | None = None,
     pause_event: Any | None = None,
 ) -> dict[str, Any]:
@@ -133,9 +134,11 @@ def export_bag_imu(
     output_path = output_dir / output_name
     temp_path = output_path.with_name(f".{output_path.name}.tmp")
 
-    def report(message: str) -> None:
+    def report(message: str, fraction: float | None = None) -> None:
         if progress is not None:
             progress(message)
+        if progress_detail is not None:
+            progress_detail(message, fraction)
 
     np, sdk = _load_runtime()
     sensor_type = sdk["OBSensorType"]
@@ -190,7 +193,8 @@ def export_bag_imu(
 
     report(
         f"开始导出 IMU：{bag_path.name}"
-        f"（名义率 accel={accel_rate_name}, gyro={gyro_rate_name}）"
+        f"（名义率 accel={accel_rate_name}, gyro={gyro_rate_name}）",
+        0.0,
     )
     success = False
     try:
@@ -281,7 +285,8 @@ def export_bag_imu(
                     if duration_ms > 0 and position_ms > 0:
                         pct = min(100.0, position_ms * 100.0 / duration_ms)
                         report(
-                            f"已导出 {total} 条（accel {accel_count} / gyro {gyro_count}），{pct:.1f}%"
+                            f"已导出 {total} 条（accel {accel_count} / gyro {gyro_count}），{pct:.1f}%",
+                            pct / 100.0,
                         )
                     else:
                         report(
@@ -305,7 +310,8 @@ def export_bag_imu(
     gyro_rate_hz = _empirical_rate_hz(gyro_timestamps, np)
     report(
         f"完成：{output_path.name}（accel {accel_count} @ {_fmt_rate(accel_rate_hz)}，"
-        f"gyro {gyro_count} @ {_fmt_rate(gyro_rate_hz)}）"
+        f"gyro {gyro_count} @ {_fmt_rate(gyro_rate_hz)}）",
+        1.0,
     )
 
     return {

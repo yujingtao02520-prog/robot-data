@@ -130,8 +130,8 @@ class ExtractorTest(unittest.TestCase):
         self.assertEqual(options.depth_chunk_frames, 30)
         self.assertEqual(options.npz_compression_level, 1)
         self.assertEqual(options.npz_workers, 2)
-        self.assertEqual(options.bag_workers, 2)
-        self.assertEqual(options.playback_rate, 2.0)
+        self.assertEqual(options.bag_workers, 1)
+        self.assertEqual(options.playback_rate, 1.0)
         self.assertEqual((options.video_width, options.video_height), (1920, 1080))
         self.assertTrue(options.write_rgb_images)
         self.assertTrue(options.write_rgb_video)
@@ -151,6 +151,7 @@ class ExtractorTest(unittest.TestCase):
         }
         cancel_event = threading.Event()
         pause_event = threading.Event()
+        progress_events: list[tuple[str, float | None]] = []
         with patch(
             "tools.imu_exporter.exporter.export_bag_imu",
             return_value=exported,
@@ -159,15 +160,20 @@ class ExtractorTest(unittest.TestCase):
                 Path("/raw/a.bag"),
                 Path("/out/a"),
                 ExtractOptions(playback_rate=4.0),
+                progress=lambda message, fraction: progress_events.append((message, fraction)),
+                progress_start=0.72,
+                progress_end=0.90,
                 cancel_event=cancel_event,
                 pause_event=pause_event,
             )
 
         kwargs = mocked_export.call_args.kwargs
+        kwargs["progress_detail"]("一半", 0.5)
         self.assertEqual(kwargs["output_name"], "imu.csv")
         self.assertEqual(kwargs["playback_rate"], 4.0)
         self.assertIs(kwargs["cancel_event"], cancel_event)
         self.assertIs(kwargs["pause_event"], pause_event)
+        self.assertEqual(progress_events, [("IMU：一半", 0.81)])
         self.assertEqual(result["path"], "imu.csv")
         self.assertEqual(result["accel"]["count"], 400)
         self.assertEqual(result["gyro"]["empirical_rate_hz"], 199.9)

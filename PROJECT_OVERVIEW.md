@@ -164,8 +164,8 @@ performance.imu_seconds
 
 ## 10. 推荐默认值
 
-- `playback_rate=2`
-- `bag_workers=2`
+- `playback_rate=1`（完整性优先）
+- `bag_workers=1`（完整性优先）
 - `depth_chunk_frames=30`
 - `npz_compression_level=1`
 - `npz_workers=2`
@@ -182,7 +182,10 @@ performance.imu_seconds
 | `program/extractor.py` | D2C、JPEG、aligned NPZ、RGB NVENC 视频和 Bag 调度 |
 | `program/__main__.py` | CLI 参数 |
 | `program/batch_config.py` | 批次配置和默认选项 |
-| `program/gui/main_window.py` | 数据解析界面 |
+| `program/gui/main_window.py` | 批量任务队列、平滑任务/整体进度与数据解析界面 |
+| `program/upload.py` | 录制目录发现、摊位映射、小 Bag 过滤、rsync 命令和上传台账 |
+| `program/gui/upload_page.py` | 数据上传队列、历史台账及暂停／继续／取消界面 |
+| `program/task_queue.py` | 多输入/多输出任务模型、递归发现与 JSON 持久化 |
 | `program/gui/batch_config_dialog.py` | 压缩、倍率和并发配置 |
 | `program/gui/data_viewer/viewer_page.py` | RGB JPEG、aligned Depth 动态 Overlay 与 RGB 视频查看 |
 | `tools/benchmark_d2c.py` | 全量倍率、并发和逐文件完整性验证 |

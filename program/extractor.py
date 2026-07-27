@@ -42,8 +42,8 @@ class ExtractOptions:
     npz_compression_level: int = 1
     npz_workers: int = 2
     npz_max_pending_chunks: int = 4
-    playback_rate: float = 2.0
-    bag_workers: int = 2
+    playback_rate: float = 1.0
+    bag_workers: int = 1
     video_width: int = 1920
     video_height: int = 1080
     video_encoder: str = "h264_nvenc"
@@ -325,11 +325,23 @@ def _export_main_task_imu(
     options: ExtractOptions,
     *,
     progress: ProgressCallback | None = None,
+    progress_start: float = 0.0,
+    progress_end: float = 1.0,
     cancel_event: Any | None = None,
     pause_event: Any | None = None,
 ) -> dict[str, Any]:
     """独立回放 IMU 流，避免高频样本被 RGB-D 的 30 Hz 聚合节流。"""
     from tools.imu_exporter.exporter import export_bag_imu
+
+    def report_imu(message: str, fraction: float | None) -> None:
+        if progress is None:
+            return
+        mapped = (
+            None
+            if fraction is None
+            else progress_start + (progress_end - progress_start) * fraction
+        )
+        progress(f"IMU：{message}", mapped)
 
     started = time.perf_counter()
     result = export_bag_imu(
@@ -339,11 +351,7 @@ def _export_main_task_imu(
         export_accel=True,
         export_gyro=True,
         playback_rate=options.playback_rate,
-        progress=(
-            (lambda message: progress(f"IMU：{message}", None))
-            if progress is not None
-            else None
-        ),
+        progress_detail=report_imu,
         cancel_event=cancel_event,
         pause_event=pause_event,
     )
@@ -669,6 +677,7 @@ def _write_rgb_video(
     fps: float,
     encoder: str,
     preset: str,
+    progress: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     if frame_count <= 0:
         raise ValueError("RGB 视频至少需要一帧")
@@ -718,19 +727,39 @@ def _write_rgb_video(
         ]
     )
 
+    command[1:1] = [
+        "-progress",
+        "pipe:1",
+        "-stats_period",
+        "0.20",
+        "-nostats",
+    ]
     started = time.perf_counter()
-    result = subprocess.run(
+    process = subprocess.Popen(
         command,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        bufsize=1,
     )
-    if result.returncode != 0:
+    assert process.stdout is not None
+    for line in process.stdout:
+        key, separator, value = line.strip().partition("=")
+        if separator and key == "frame" and progress is not None:
+            try:
+                progress(min(1.0, max(0.0, int(value) / frame_count)))
+            except ValueError:
+                pass
+    stderr = process.stderr.read() if process.stderr is not None else ""
+    returncode = process.wait()
+    if returncode != 0:
         temp_path.unlink(missing_ok=True)
         raise RuntimeError(
-            f"FFmpeg {encoder} 编码失败（exit={result.returncode}）："
-            f"{result.stderr.strip()}"
+            f"FFmpeg {encoder} 编码失败（exit={returncode}）："
+            f"{stderr.strip()}"
         )
+    if progress is not None:
+        progress(1.0)
     temp_path.replace(output_path)
     return {
         "path": output_path.name,
@@ -752,6 +781,7 @@ def extract_bag(
     options: ExtractOptions | None = None,
     batch_config: BatchConfig | None = None,
     *,
+    output_dir_override: Path | None = None,
     progress: ProgressCallback | None = None,
     cancel_event: Any | None = None,
     pause_event: Any | None = None,
@@ -781,7 +811,13 @@ def extract_bag(
         raise ValueError("max_frames 必须大于 0")
 
     cv2, np, sdk = _load_runtime()
-    output_dir = output_directory_for_bag(bag_path, output_root, batch_config)
+    # 批处理工作流需要保留现场采集会话的相对目录，避免多个会话中同名
+    # camera_*.bag 的导出结果相互覆盖。常规 CLI/GUI 路径仍使用原有规则。
+    output_dir = (
+        output_dir_override.expanduser().resolve()
+        if output_dir_override is not None
+        else output_directory_for_bag(bag_path, output_root, batch_config)
+    )
     rgb_dir = output_dir / "rgb"
     depth_dir = output_dir / "depth"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -847,6 +883,17 @@ def extract_bag(
     def report(message: str, fraction: float | None = None) -> None:
         if progress is not None:
             progress(message, fraction)
+
+    raw_weights = {
+        "rgbd": 0.48,
+        "imu": 0.47 if options.write_imu else 0.0,
+        "video": 0.05 if options.write_rgb_video else 0.0,
+    }
+    weight_total = sum(raw_weights.values())
+    rgbd_end = raw_weights["rgbd"] / weight_total
+    imu_start = rgbd_end
+    imu_end = imu_start + raw_weights["imu"] / weight_total
+    video_start = imu_end
 
     def on_status(status: Any) -> None:
         nonlocal playback_status
@@ -1114,7 +1161,11 @@ def extract_bag(
                 )
                 report(
                     f"{bag_path.name}: {frame_count} 对 D2C RGB-D 帧",
-                    fraction,
+                    (
+                        rgbd_end * fraction
+                        if fraction is not None
+                        else None
+                    ),
                 )
 
         submit_depth_chunk()
@@ -1131,19 +1182,23 @@ def extract_bag(
         if frame_count == 0:
             raise RuntimeError("没有提取到匹配的 D2C RGB-D 帧")
 
+        report("RGB-D 提取阶段完成", rgbd_end)
+
         if options.write_imu:
-            report("正在独立回放 Bag 导出完整 IMU", None)
+            report("正在独立回放 Bag 导出完整 IMU", imu_start)
             imu_metadata = _export_main_task_imu(
                 bag_path,
                 output_dir,
                 options,
                 progress=progress,
+                progress_start=imu_start,
+                progress_end=imu_end,
                 cancel_event=cancel_event,
                 pause_event=pause_event,
             )
 
         if options.write_rgb_video:
-            report("正在使用 NVENC 生成独立 RGB 视频", None)
+            report("正在使用 NVENC 生成独立 RGB 视频", video_start)
             video_metadata = _write_rgb_video(
                 rgb_dir,
                 output_dir / "rgb.mp4",
@@ -1153,6 +1208,12 @@ def extract_bag(
                 fps=source_fps,
                 encoder=options.video_encoder,
                 preset=options.video_preset,
+                progress=(
+                    lambda fraction: report(
+                        f"正在生成 RGB 视频：{fraction * 100:.1f}%",
+                        video_start + (1.0 - video_start) * fraction,
+                    )
+                ),
             )
     except Exception as exc:
         if pipeline is not None:

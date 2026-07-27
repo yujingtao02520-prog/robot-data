@@ -34,7 +34,7 @@ conda activate "$(pwd)/.conda-env"
 # GUI
 python -m program gui
 
-# 默认：2×回放、2 个 Bag 进程
+# 默认：完整性优先，1×回放、1 个 Bag 进程
 python -m program extract INPUT.bag --output "parsed data"
 
 # 多 Bag，允许 1～4 个进程
@@ -45,6 +45,26 @@ python -m program extract BAG_1.bag BAG_2.bag BAG_3.bag \
 python -m program extract INPUT.bag \
   --output "intermediate/smoke" --max-frames 60
 ```
+
+## GUI 批量任务队列
+
+GUI 左侧的“00 数据上传”已整合旧 `upload_tui.py` 的生产流程：
+
+- 扫描单个 `camera_glove_recording_*` 目录、任意根目录或 `/media/<用户>`；
+- 从目录名读取拍摄日期，并按 8 个世纪金源门店／摊位映射写入服务器文件树；
+- 默认排除小于 1 GiB 的 `.bag`，JSON 等配套文件不受影响；
+- 使用 rsync 断点续传，支持并发、暂停、继续、取消和失败重试；
+- 将输入、摊位、日期、耗时、传输量和错误写入 `reports/upload_log.csv`。
+
+上传不会在现场源盘创建标记文件。开始上传前需要保证 SSH 密钥或现有 SSH
+认证可用；服务器用户、地址、端口、目标根目录、过滤阈值、并发数和台账路径
+均可在页面顶部修改。
+
+“批量解析”页支持一次扫描一个根目录，并按“包含 Bag 的源目录”自动拆分任务。每个任务使用独立输出根目录：默认写到源目录同级的 `<源目录名>_align_v3`，也可先指定统一输出根目录，或直接编辑任务表中的输出目录。历史 `_align*` 输出目录不会被再次扫描。
+
+任务队列可保存/加载为 JSON；执行时按任务顺序运行，单个任务失败不会阻断后续任务。任务表显示每项进度，底部显示按待处理 Bag 数量加权的整体进度。RGB-D、IMU、FFmpeg 视频编码分别占一个连续进度阶段，界面以 35 ms 动画插值显示，避免进度条整段跳跃。
+
+正式全量数据请保留默认的 `1×` 和 `1` 个 Bag 进程。选择 2×/4×或多进程时，GUI 会在启动前提示完整性风险。
 
 主要参数：
 

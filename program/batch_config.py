@@ -94,8 +94,8 @@ class ExtractionOptions:
     npz_compression_level: int = 1
     npz_workers: int = 2
     npz_max_pending_chunks: int = 4
-    playback_rate: float = 2.0
-    bag_workers: int = 2
+    playback_rate: float = 1.0
+    bag_workers: int = 1
     video_width: int = 1920
     video_height: int = 1080
     video_encoder: str = "h264_nvenc"

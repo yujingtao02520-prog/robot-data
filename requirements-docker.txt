@@ -1,0 +1,8 @@
+# Runtime dependencies for the production Docker image.
+# The Orbbec Python extension and its pyorbbecsdk2 package metadata are vendored
+# under tools/orbbec_loader/third_party, so do not install a second SDK wheel.
+PyQt6==6.4.2
+PyQt6-Qt6==6.4.2
+PyQt6-sip==13.10.2
+numpy==1.26.4
+opencv-python==4.11.0.86

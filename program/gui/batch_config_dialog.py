@@ -256,13 +256,16 @@ class BatchConfigDialog(QDialog):
 
         self.playback_rate_combo = QComboBox()
         for rate in (1.0, 2.0, 4.0):
-            self.playback_rate_combo.addItem(f"{rate:g}×", rate)
-        self.playback_rate_combo.setCurrentIndex(1)
+            label = f"{rate:g}×"
+            if rate > 1.0:
+                label += "（实验，需验证完整性）"
+            self.playback_rate_combo.addItem(label, rate)
+        self.playback_rate_combo.setCurrentIndex(0)
         layout.addRow("Bag 回放倍率:", self.playback_rate_combo)
 
         self.bag_worker_spin = QSpinBox()
         self.bag_worker_spin.setRange(1, 4)
-        self.bag_worker_spin.setValue(2)
+        self.bag_worker_spin.setValue(1)
         self.bag_worker_spin.setSuffix(" 个进程")
         layout.addRow("Bag 并发:", self.bag_worker_spin)
 

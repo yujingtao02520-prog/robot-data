@@ -1,0 +1,20 @@
+.git
+.gitignore
+.claude
+.conda-env
+.vscode
+
+__pycache__
+*.py[cod]
+*.log
+
+Log
+original data
+out put
+intermediate
+alignment_checks/performance_runs
+tests
+
+*.bag
+*.mp4
+*.npz
