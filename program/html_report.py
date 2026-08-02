@@ -175,8 +175,37 @@ def _legacy_routes(source_root: Path) -> tuple[list[dict[str, Any]], dict[str, A
             },
         )
 
-    for dirpath, _dirs, filenames in os.walk(source_root):
+    def load_check(directory: Path, check_match: re.Match[str] | None = None) -> None:
+        check_match = check_match or LEGACY_CHECK_DIR_RE.fullmatch(directory.name)
+        if check_match is None:
+            return
+        index_match = re.search(r"_(\d+)$", check_match.group(1))
+        index = int(index_match.group(1)) if index_match else -1
+        session = directory.parent.parent
+        bag = ensure_bag(session, index)
+        manifest = _safe_json(directory / "bag_frame_manifest.json")
+        result = _safe_json(directory / "result_complete.json")
+        if manifest and manifest.get("bag_duration_ms") is not None:
+            try:
+                bag["duration_ms"] = int(manifest["bag_duration_ms"])
+            except (TypeError, ValueError):
+                pass
+        if result:
+            decision = result.get("decision")
+            if decision == "keep" and bag["decision"] != "discard":
+                bag["decision"] = "keep"
+            elif decision in ("discard", "reject_entire_video"):
+                # 重复检测存在冲突时采用保守口径：任一拒绝即视为坏 Bag。
+                bag["decision"] = "discard"
+
+    for dirpath, directories, filenames in os.walk(source_root):
         directory = Path(dirpath)
+        for child_name in tuple(directories):
+            check_match = LEGACY_CHECK_DIR_RE.fullmatch(child_name)
+            if check_match is None:
+                continue
+            load_check(directory / child_name, check_match)
+            directories.remove(child_name)
         if LEGACY_SESSION_RE.fullmatch(directory.name):
             ensure_session(directory)
             for filename in filenames:
@@ -197,26 +226,9 @@ def _legacy_routes(source_root: Path) -> tuple[list[dict[str, Any]], dict[str, A
                 ).isoformat()
 
         check_match = LEGACY_CHECK_DIR_RE.fullmatch(directory.name)
-        if not check_match:
-            continue
-        index_match = re.search(r"_(\d+)$", check_match.group(1))
-        index = int(index_match.group(1)) if index_match else -1
-        session = directory.parent.parent
-        bag = ensure_bag(session, index)
-        manifest = _safe_json(directory / "bag_frame_manifest.json")
-        result = _safe_json(directory / "result_complete.json")
-        if manifest and manifest.get("bag_duration_ms") is not None:
-            try:
-                bag["duration_ms"] = int(manifest["bag_duration_ms"])
-            except (TypeError, ValueError):
-                pass
-        if result:
-            decision = result.get("decision")
-            if decision == "keep" and bag["decision"] != "discard":
-                bag["decision"] = "keep"
-            elif decision in ("discard", "reject_entire_video"):
-                # 重复检测存在冲突时采用保守口径：任一拒绝即视为坏 Bag。
-                bag["decision"] = "discard"
+        if check_match is not None:
+            directories.clear()
+            load_check(directory, check_match)
 
     if not sessions or not bags:
         return [], {}
@@ -689,7 +701,10 @@ def _option_values(values: Iterable[str]) -> str:
     )
 
 
-def render_html_report(data: dict[str, Any]) -> str:
+def render_html_report(
+    data: dict[str, Any],
+    auto_reload_seconds: int | None = None,
+) -> str:
     routes = data["routes"]
     totals = data["totals"]
     legacy = data.get("source_kind") == "legacy_shijijingyuan"
@@ -778,12 +793,28 @@ def render_html_report(data: dict[str, Any]) -> str:
         for layer in ("raw", "processed", "reports")
     )
     state_values = ["处理中", "已归档", processed_state, completed_state, "有问题"]
+    reload_seconds = (
+        max(5, int(auto_reload_seconds))
+        if auto_reload_seconds is not None
+        else None
+    )
+    reload_meta = (
+        f'<meta http-equiv="refresh" content="{reload_seconds}"/>'
+        if reload_seconds is not None
+        else ""
+    )
+    reload_note = (
+        f"；浏览器每 {reload_seconds} 秒自动重新载入此报告"
+        if reload_seconds is not None
+        else ""
+    )
 
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
+{reload_meta}
 <title>{escape(title)}</title>
 <style>
 :root{{--bg:#f9f9f7;--surface:#fcfcfb;--ink:#0b0b0b;--ink2:#52514e;--muted:#898781;
@@ -828,7 +859,7 @@ footer{{text-align:center;color:var(--muted);font-size:12px;padding:20px}}
 <h1>{escape(title)}</h1>
 <div class="meta">数据源（只读）：<b>{escape(data.get("source_root") or data["server_root"])}</b>　·　生成于 <b>{escape(data["generated_at"])}</b></div>
 <div class="summary">{len(by_store):,} 店 · {len(by_station):,} 摊位 · {len(sessions):,} 场次 · {discovered:,} Bag · {_human_duration(data["total_duration_ms"])} · {_human_bytes(data["total_bytes"])}</div>
-<div class="note">统计来源：{escape(source_note)}；{escape(duration_note)}</div>
+<div class="note">统计来源：{escape(source_note)}；{escape(duration_note)}{escape(reload_note)}</div>
 </header>
 <nav><a href="#overview">概览</a><a href="#store">按店铺</a><a href="#station">按摊位</a><a href="#date">按日期</a><a href="#progress">处理进度</a><a href="#sessions">场次明细</a><a href="#issues">异常 Bag</a></nav>
 <main>
@@ -896,6 +927,8 @@ footer{{text-align:center;color:var(--muted);font-size:12px;padding:20px}}
 def generate_html_report(
     server_root: Path,
     output_path: Path | None = None,
+    *,
+    auto_reload_seconds: int | None = None,
 ) -> Path:
     data = collect_report_data(server_root)
     destination = (
@@ -903,5 +936,8 @@ def generate_html_report(
         if output_path is not None
         else Path(data["server_root"]) / "reports" / "report.html"
     )
-    _atomic_text(destination, render_html_report(data))
+    _atomic_text(
+        destination,
+        render_html_report(data, auto_reload_seconds=auto_reload_seconds),
+    )
     return destination

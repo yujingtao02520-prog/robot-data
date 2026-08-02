@@ -1,0 +1,14 @@
+{
+  "schema": "litchi.upload.device_station_map.v1",
+  "description": "相机 JSON 中 device.serial_number 到店铺摊位的映射。GUI 自动识别后仍允许人工覆盖。",
+  "mappings": {
+    "CL8L56301E4": {"station_id": "1", "station_name": "湖嗦（世纪金源店）- 出餐人员"},
+    "CL8L563012F": {"station_id": "2", "station_name": "湖嗦（世纪金源店）- 配菜人员"},
+    "CL8L5630149": {"station_id": "3", "station_name": "船歌饺子（世纪金源店）- 包饺子人员"},
+    "CL8L56301P1": {"station_id": "4", "station_name": "还湘（世纪金源店）- 切菜1号员工（右）"},
+    "CL8L56301E5": {"station_id": "5", "station_name": "茶百道（世纪金源店）- 切水果、煮茶人员"},
+    "CL8L56300YL": {"station_id": "6", "station_name": "霸王茶姬（世纪金源店）- 切水果人员"},
+    "CL8L56301JV": {"station_id": "7", "station_name": "船歌饺子（世纪金源店）- 凉菜摊位"},
+    "CL8L56300K2": {"station_id": "8", "station_name": "还湘（世纪金源店）- 切菜2号员工（左）"}
+  }
+}

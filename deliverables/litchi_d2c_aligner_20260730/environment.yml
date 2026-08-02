@@ -1,0 +1,12 @@
+name: litchi-d2c-aligner
+channels:
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - numpy==1.26.4
+      - opencv-python==4.11.0.86
+      - PyQt6==6.4.2
+      - PyQt6-Qt6==6.4.2
+      - PyQt6-sip==13.10.2

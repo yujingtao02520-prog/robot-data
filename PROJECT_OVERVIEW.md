@@ -182,9 +182,17 @@ performance.imu_seconds
 | `program/extractor.py` | D2C、JPEG、aligned NPZ、RGB NVENC 视频和 Bag 调度 |
 | `program/__main__.py` | CLI 参数 |
 | `program/batch_config.py` | 批次配置和默认选项 |
-| `program/gui/main_window.py` | 批量任务队列、平滑任务/整体进度与数据解析界面 |
-| `program/upload.py` | 录制目录发现、摊位映射、小 Bag 过滤、rsync 命令和上传台账 |
-| `program/gui/upload_page.py` | 数据上传队列、历史台账及暂停／继续／取消界面 |
+| `program/gui/main_window.py` | 仅负责主窗口、模块导航、统一样式和关闭保护 |
+| `program/gui/extract_page.py` | D2C/IMU 批量解析页面、任务队列与平滑进度 |
+| `program/upload.py` | 上传后端兼容门面，旧导入路径保持有效 |
+| `program/uploading/models.py` | 摊位映射、任务/设置模型和通用格式规则 |
+| `program/uploading/scanning.py` | 移动盘、录制目录和 Bag 的只读发现 |
+| `program/uploading/transport.py` | SSH/rsync 命令、进度解析和传输执行 |
+| `program/uploading/persistence.py` | 单实例锁、CSV 台账和 U 盘偏好 |
+| `program/gui/upload/page.py` | 上传页面状态与用户操作编排 |
+| `program/gui/upload/dialogs.py` | 跨盘选择、U 盘标签和目录筛选对话框 |
+| `program/gui/upload/workers.py` | 扫描线程与可恢复上传调度器 |
+| `program/gui/upload_page.py` | 上传 GUI 兼容入口，旧导入路径保持有效 |
 | `program/task_queue.py` | 多输入/多输出任务模型、递归发现与 JSON 持久化 |
 | `program/gui/batch_config_dialog.py` | 压缩、倍率和并发配置 |
 | `program/gui/data_viewer/viewer_page.py` | RGB JPEG、aligned Depth 动态 Overlay 与 RGB 视频查看 |

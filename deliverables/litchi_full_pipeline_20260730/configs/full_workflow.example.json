@@ -1,0 +1,46 @@
+{
+  "schema": "robot_data.full_workflow.v1",
+  "incoming_root": "/mnt/robot-incoming",
+  "server_root": "/mnt/robot-data-server",
+  "quality": {
+    "minimum_size_bytes": 1048576,
+    "minimum_stable_age_seconds": 300,
+    "sdk_probe": true,
+    "probe_timeout_seconds": 10
+  },
+  "routes": [
+    {
+      "source": "2026-07-26/示例门店_示例工位",
+      "batch": {
+        "schema": "robot_data.batch_config.v1",
+        "metadata": {
+          "store_name": "示例门店",
+          "location_code": "示例工位",
+          "collection_date": "2026-07-26",
+          "operator": "示例采集员"
+        },
+        "naming_rule": {
+          "type": "template",
+          "template_id": "camera_sequence"
+        },
+        "extraction_options": {
+          "write_rgb_images": true,
+          "write_rgb_video": true,
+          "write_imu": true,
+          "depth_chunk_frames": 30,
+          "npz_compression_level": 1,
+          "npz_workers": 2,
+          "npz_max_pending_chunks": 4,
+          "playback_rate": 1.0,
+          "bag_workers": 1,
+          "video_width": 1920,
+          "video_height": 1080,
+          "video_encoder": "h264_nvenc",
+          "video_preset": "p1",
+          "max_match_delta_ms": 50.0
+        }
+      }
+    }
+  ]
+}
+

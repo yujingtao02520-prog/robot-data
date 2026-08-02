@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt6.QtCore import QThread, QUrl, pyqtSignal
+from PyQt6.QtCore import QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -42,14 +43,21 @@ class ReportWorker(QThread):
         source_root: Path,
         output_path: Path,
         parent: QWidget | None = None,
+        *,
+        auto_reload_seconds: int | None = None,
     ) -> None:
         super().__init__(parent)
         self.source_root = source_root
         self.output_path = output_path
+        self.auto_reload_seconds = auto_reload_seconds
 
     def run(self) -> None:
         try:
-            result = generate_html_report(self.source_root, self.output_path)
+            result = generate_html_report(
+                self.source_root,
+                self.output_path,
+                auto_reload_seconds=self.auto_reload_seconds,
+            )
         except Exception as exc:
             self.failed.emit(str(exc))
             return
@@ -62,6 +70,10 @@ class ReportPage(QWidget):
         self.worker: ReportWorker | None = None
         self.current_report: Path | None = None
         self._output_is_automatic = True
+        self._generation_was_automatic = False
+        self._refresh_pending = False
+        self._live_timer = QTimer(self)
+        self._live_timer.timeout.connect(self._live_refresh_tick)
         self._build_ui()
         legacy_root = PROJECT_ROOT / "data restore"
         if legacy_root.is_dir():
@@ -122,6 +134,21 @@ class ReportPage(QWidget):
         action_row = QHBoxLayout()
         self.status_label = QLabel("就绪", self)
         action_row.addWidget(self.status_label, 1)
+        self.live_refresh_check = QCheckBox("实时更新", self)
+        self.live_refresh_check.setToolTip(
+            "按设定周期在后台重新扫描并原子更新报告；不会并发重复扫描。"
+        )
+        self.live_refresh_check.toggled.connect(self._live_refresh_toggled)
+        action_row.addWidget(self.live_refresh_check)
+        self.refresh_interval_spin = QSpinBox(self)
+        self.refresh_interval_spin.setRange(15, 3600)
+        self.refresh_interval_spin.setValue(60)
+        self.refresh_interval_spin.setSuffix(" 秒")
+        self.refresh_interval_spin.setToolTip(
+            "NFS或数据量很大时建议60秒以上，避免统计扫描影响上传与解析。"
+        )
+        self.refresh_interval_spin.valueChanged.connect(self._live_interval_changed)
+        action_row.addWidget(self.refresh_interval_spin)
         self.auto_open_check = QCheckBox("完成后自动打开", self)
         self.auto_open_check.setChecked(True)
         action_row.addWidget(self.auto_open_check)
@@ -220,25 +247,78 @@ class ReportPage(QWidget):
             return None
         return source, output
 
-    def _start_generation(self) -> None:
+    def _live_refresh_toggled(self, enabled: bool) -> None:
+        if not enabled:
+            self._live_timer.stop()
+            self._refresh_pending = False
+            self.status_label.setText("实时更新已关闭")
+            return
+        if self._paths() is None:
+            self.live_refresh_check.blockSignals(True)
+            self.live_refresh_check.setChecked(False)
+            self.live_refresh_check.blockSignals(False)
+            return
+        self._live_timer.start(self.refresh_interval_spin.value() * 1000)
+        self.log.appendPlainText(
+            f"已开启实时更新：每 {self.refresh_interval_spin.value()} 秒刷新一次。"
+        )
+        self._start_generation(automatic=True)
+
+    def _live_interval_changed(self, seconds: int) -> None:
+        if self.live_refresh_check.isChecked():
+            self._live_timer.start(int(seconds) * 1000)
+            self.status_label.setText(f"实时更新运行中 · 每 {seconds} 秒")
+
+    def _live_refresh_tick(self) -> None:
         if self.is_running():
+            self._refresh_pending = True
+            self.status_label.setText("正在刷新 · 已排队下一次更新")
+            return
+        self._start_generation(automatic=True)
+
+    def _start_generation(
+        self,
+        _checked: bool = False,
+        *,
+        automatic: bool = False,
+    ) -> None:
+        if self.is_running():
+            if automatic:
+                self._refresh_pending = True
             return
         paths = self._paths()
         if paths is None:
             return
         source, output = paths
-        self.current_report = None
-        self.open_button.setEnabled(False)
-        self.open_folder_button.setEnabled(False)
+        self._generation_was_automatic = automatic
+        if not automatic:
+            self.current_report = None
+            self.open_button.setEnabled(False)
+            self.open_folder_button.setEnabled(False)
+            self.log.clear()
+            self.log.appendPlainText(f"来源：{source}")
+            self.log.appendPlainText(f"输出：{output}")
         self.generate_button.setEnabled(False)
-        self.status_label.setText("正在只读扫描…")
+        self.status_label.setText(
+            "正在实时刷新…" if automatic else "正在只读扫描…"
+        )
         self.progress_bar.setRange(0, 0)
-        self.log.clear()
-        self.log.appendPlainText(f"来源：{source}")
-        self.log.appendPlainText(f"输出：{output}")
-        self.log.appendPlainText("正在统计目录、Bag 元数据和检测结果，请稍候…")
-
-        self.worker = ReportWorker(source, output, parent=self)
+        self.log.appendPlainText(
+            "实时刷新：正在统计最新目录和文件大小…"
+            if automatic
+            else "正在统计目录、Bag 元数据和检测结果，请稍候…"
+        )
+        reload_seconds = (
+            self.refresh_interval_spin.value()
+            if self.live_refresh_check.isChecked()
+            else None
+        )
+        self.worker = ReportWorker(
+            source,
+            output,
+            parent=self,
+            auto_reload_seconds=reload_seconds,
+        )
         self.worker.completed.connect(self._generation_finished)
         self.worker.failed.connect(self._generation_failed)
         self.worker.finished.connect(self._worker_stopped)
@@ -247,21 +327,30 @@ class ReportPage(QWidget):
     def _generation_finished(self, result: object) -> None:
         report = Path(result).expanduser().resolve()
         self.current_report = report
-        self.status_label.setText("报告已生成")
+        self.status_label.setText(
+            f"实时报告已更新 · 每 {self.refresh_interval_spin.value()} 秒"
+            if self.live_refresh_check.isChecked()
+            else "报告已生成"
+        )
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.open_button.setEnabled(report.is_file())
         self.open_folder_button.setEnabled(report.parent.is_dir())
         self.log.appendPlainText(f"完成：{report}")
-        if self.auto_open_check.isChecked():
+        if self.auto_open_check.isChecked() and not self._generation_was_automatic:
             self._open_report()
 
     def _generation_failed(self, message: str) -> None:
-        self.status_label.setText("生成失败")
+        self.status_label.setText(
+            "实时刷新失败，将按周期重试"
+            if self._generation_was_automatic and self.live_refresh_check.isChecked()
+            else "生成失败"
+        )
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.log.appendPlainText("错误：" + message)
-        QMessageBox.critical(self, "报告生成失败", message)
+        if not self._generation_was_automatic:
+            QMessageBox.critical(self, "报告生成失败", message)
 
     def _worker_stopped(self) -> None:
         self.generate_button.setEnabled(True)
@@ -269,6 +358,9 @@ class ReportPage(QWidget):
         self.worker = None
         if worker is not None:
             worker.deleteLater()
+        if self.live_refresh_check.isChecked() and self._refresh_pending:
+            self._refresh_pending = False
+            QTimer.singleShot(0, lambda: self._start_generation(automatic=True))
 
     def _refresh_existing_report(self) -> None:
         text = self.output_edit.text().strip()

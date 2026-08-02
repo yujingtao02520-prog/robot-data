@@ -9,7 +9,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
+from program.gui.extract_page import ExtractPage
 from program.gui.main_window import MainWindow
+from program.gui.upload.dialogs import CrossDiskDialog, DiskDetailDialog
+from program.upload import DirectoryFilter, DiskInfo, RecordingInfo, UploadPrefs
 from program.gui.report_page import (
     ReportPage,
     ReportWorker,
@@ -21,6 +24,42 @@ class ReportPageTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_cross_disk_dialog_keeps_per_recording_station(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            recording = root / "camera_glove_recording_20260728_101010"
+            recording.mkdir()
+            disk = DiskInfo(root, "TEST", 100, 50)
+            info = RecordingInfo(recording, "2026.7.28", "TEST", 1, 0, 3)
+            dialog = CrossDiskDialog(
+                [], set(), 0, DirectoryFilter(),
+                default_station_id="5", known_stations={recording.name: "4"},
+            )
+            if dialog.worker is not None:
+                dialog.worker.wait(1000)
+            dialog._loaded([(disk, info)])
+            combo = dialog.table.cellWidget(0, 7)
+            self.assertEqual(str(combo.currentData()), "4")
+            combo.setCurrentIndex(combo.findData("6"))
+            dialog._accept()
+            self.assertEqual(dialog.selected_stations[str(recording.resolve())], "6")
+            dialog.close()
+
+    def test_disk_detail_dialog_constructs_after_module_split(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            recording = root / "camera_glove_recording_20260728_101010"
+            recording.mkdir()
+            (recording / "a.bag").write_bytes(b"bag")
+            dialog = DiskDetailDialog(
+                DiskInfo(root, "TEST", 100, 50),
+                UploadPrefs(root / "prefs.json"),
+                set(),
+                0,
+            )
+            self.assertEqual(dialog.windowTitle(), "U 盘详情：TEST")
+            dialog.close()
 
     def test_default_output_distinguishes_legacy_and_standard_roots(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -53,7 +92,7 @@ class ReportPageTest(unittest.TestCase):
             output = root / "result.html"
             completed: list[Path] = []
             failed: list[str] = []
-            worker = ReportWorker(source, output)
+            worker = ReportWorker(source, output, auto_reload_seconds=30)
             worker.completed.connect(completed.append)
             worker.failed.connect(failed.append)
 
@@ -62,7 +101,27 @@ class ReportPageTest(unittest.TestCase):
             self.assertEqual(failed, [])
             self.assertEqual(completed, [output.resolve()])
             self.assertTrue(output.is_file())
-            self.assertIn("机器人数据 · 综合分析报告", output.read_text(encoding="utf-8"))
+            html = output.read_text(encoding="utf-8")
+            self.assertIn("机器人数据 · 综合分析报告", html)
+            self.assertIn('<meta http-equiv="refresh" content="30"/>', html)
+
+    def test_page_exposes_non_overlapping_live_refresh_controls(self) -> None:
+        page = ReportPage()
+        self.assertFalse(page.live_refresh_check.isChecked())
+        self.assertFalse(page._live_timer.isActive())
+        self.assertEqual(page.refresh_interval_spin.value(), 60)
+
+        class BusyWorker:
+            @staticmethod
+            def isRunning() -> bool:
+                return True
+
+        page.worker = BusyWorker()
+        page._live_refresh_tick()
+        self.assertTrue(page._refresh_pending)
+        self.assertIn("已排队", page.status_label.text())
+        page.worker = None
+        page.close()
 
     def test_page_updates_default_output_when_source_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -97,6 +156,8 @@ class ReportPageTest(unittest.TestCase):
             ],
         )
         self.assertEqual(window.page_stack.count(), 6)
+        self.assertIsInstance(window.extract_page, ExtractPage)
+        self.assertEqual(window.upload_page.__class__.__module__, "program.gui.upload.page")
         window.overview_page.navigate_requested.emit("report")
         self.assertEqual(
             window.page_stack.currentIndex(),

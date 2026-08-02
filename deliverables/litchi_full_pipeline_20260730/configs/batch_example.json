@@ -1,0 +1,36 @@
+{
+  "schema": "robot_data.batch_config.v1",
+  "batch_id": "demo_store_station_20260712",
+  "metadata": {
+    "store_name": "示例门店",
+    "location_code": "示例工位",
+    "operator": "示例操作员",
+    "operator_id": "DEMO001",
+    "collection_date": "2026-07-12",
+    "device_group_id": "DEMO-DEVICE-GROUP",
+    "notes": "示例配置，不对应真实采集数据"
+  },
+  "naming_rule": {
+    "type": "template",
+    "template_id": "camera_sequence",
+    "custom_pattern": null
+  },
+  "extraction_options": {
+    "write_rgb_video": true,
+    "write_imu": true,
+    "write_depth_preview": true,
+    "write_rgb_depth_overlay": true,
+    "depth_chunk_frames": 120,
+    "min_depth_mm": 20.0,
+    "max_depth_mm": 5000.0,
+    "default_fps": 30.0,
+    "max_match_delta_ms": 50.0,
+    "max_frames": null
+  },
+  "source_patterns": {
+    "directory_pattern": "camera_glove_recording_YYYYMMDD_HHMMSS",
+    "bag_pattern": "camera_\\d+_rgb_depth_\\d+\\.bag"
+  },
+  "created_at": "2026-07-12T10:30:00.000Z",
+  "version": "1.0.0"
+}
