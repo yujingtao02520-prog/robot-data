@@ -11,9 +11,19 @@ __pycache__
 Log
 original data
 out put
+data restore
 intermediate
-alignment_checks/performance_runs
+alignment_checks
 tests
+reports
+deliverables
+
+public-report-site/.git
+public-report-site/.openai
+public-report-site/.vinext
+public-report-site/.wrangler
+public-report-site/dist
+public-report-site/node_modules
 
 *.bag
 *.mp4
