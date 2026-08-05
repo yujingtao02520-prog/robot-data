@@ -1,7 +1,0 @@
-# The bundled Orbbec SDK extension targets CPython 3.10 on x86_64 Linux.
-PyQt6==6.4.2
-PyQt6-Qt6==6.4.2
-PyQt6-sip==13.10.2
-numpy==1.26.4
-opencv-python==4.11.0.86
-pyorbbecsdk2==2.1.1
