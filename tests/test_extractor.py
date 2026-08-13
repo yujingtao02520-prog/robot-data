@@ -25,6 +25,7 @@ from program.extractor import (
     _write_depth_chunk_level,
     extract_many,
     output_directory_for_bag,
+    raw_data_directory_for_bag,
 )
 
 
@@ -43,6 +44,18 @@ class ExtractorTest(unittest.TestCase):
         self.assertEqual(
             output_directory_for_bag(bag, Path("/out")),
             Path("/out/camera_1_rgb_depth_001"),
+        )
+
+    def test_raw_data_directory_uses_existing_raw_data_parent(self) -> None:
+        self.assertEqual(
+            raw_data_directory_for_bag(Path("/recording/camera_1/raw_data/camera_1.bag")),
+            Path("/recording/camera_1/raw_data"),
+        )
+
+    def test_raw_data_directory_creates_child_for_bag_outside_raw_data(self) -> None:
+        self.assertEqual(
+            raw_data_directory_for_bag(Path("/recording/camera_1/camera_1.bag")),
+            Path("/recording/camera_1/raw_data"),
         )
 
     def test_output_directory_uses_three_level_batch_structure(self) -> None:
@@ -64,6 +77,10 @@ class ExtractorTest(unittest.TestCase):
         self.assertEqual(
             dict(STORE_WORKSTATION_PRESETS)["湖嗦"],
             ("配菜工位", "出餐工位"),
+        )
+        self.assertEqual(
+            dict(STORE_WORKSTATION_PRESETS)["北京合生汇拧季柠檬茶店"],
+            ("切水果",),
         )
         config = BatchConfig(
             metadata=BatchMetadata(
@@ -112,6 +129,29 @@ class ExtractorTest(unittest.TestCase):
         self.assertEqual(results, manifests)
         self.assertEqual(completed, [(Path("/raw/a.bag"), 10), (Path("/raw/b.bag"), 20)])
         self.assertEqual(mocked_extract.call_count, 2)
+
+    def test_extract_many_can_write_directly_to_raw_data(self) -> None:
+        bag = Path("/recording/camera_1/raw_data/camera_1.bag")
+        with patch("program.extractor.extract_bag", return_value={"status": "succeeded"}) as mocked_extract:
+            extract_many(
+                [bag],
+                Path("/unused"),
+                ExtractOptions(bag_workers=1),
+                raw_data_output=True,
+            )
+
+        self.assertEqual(
+            mocked_extract.call_args.kwargs["output_dir_override"],
+            Path("/recording/camera_1/raw_data"),
+        )
+
+    def test_raw_data_output_rejects_two_bags_for_one_target_directory(self) -> None:
+        with self.assertRaisesRegex(ValueError, "独立的 raw_data 目录"):
+            extract_many(
+                [Path("/recording/camera_1/a.bag"), Path("/recording/camera_1/b.bag")],
+                Path("/unused"),
+                raw_data_output=True,
+            )
 
     def test_extract_many_stops_before_starting_next_bag(self) -> None:
         cancel_event = threading.Event()

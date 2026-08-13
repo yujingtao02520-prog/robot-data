@@ -1,0 +1,28 @@
+{
+  "schema": "litchi.tree_translation_cn_en.v1",
+  "description": "litchi_data 中文目录段 → test-1 英文目录段映射。由 litchi_data 与 test-1 两边共有的 8 个录制目录位置配对推导，7/8 完全吻合；凉菜摊位为推断后经人工确认。未命中段脚本会告警并按原文保留。",
+  "map": {
+    "住宿和餐饮业": "Accommodation_and_Food_Service_Activities",
+    "餐饮业": "Food_and_Beverage_Services",
+    "正餐服务": "Full_Service_Restaurants",
+    "饮料及冷饮服务": "Beverage_and_Cold_Drink_Services",
+    "其他饮料及冷饮服务": "Other_Beverage_and_Cold_Drink_Services",
+    "湖嗦（世纪金源店）": "Husuo_(Century_Jinyuan_Store)",
+    "船歌饺子（世纪金源店）": "Chuange_Dumplings_(Century_Jinyuan_Store)",
+    "还湘（世纪金源店）": "Huanxiang_(Century_Jinyuan_Store)",
+    "茶百道（世纪金源店）": "ChaBaiDao_(Century_Jinyuan_Store)",
+    "霸王茶姬（世纪金源店）": "CHAGEE_(Century_Jinyuan_Store)",
+    "北京合生汇拧季柠檬茶店": "Ningji_Lemon_Tea_(Beijing_Hopson_One)",
+    "其他中餐烹饪人员": "Other_Chinese_Culinary_Personnel",
+    "其他调酒和茶艺人员": "Other_Bartending_and_Tea_Art_Personnel",
+    "中式面点师": "Chinese_Pastry_Chef",
+    "出餐人员": "Meal_Expediting_Staff",
+    "配菜人员": "Prep_Cook_Staff",
+    "切菜1号员工（右）": "Vegetable_Cutting_Staff_01_(Right)",
+    "切菜2号员工（左）": "Vegetable_Cutting_Staff_02_(Left)",
+    "包饺子人员": "Dumpling_Making_Staff",
+    "切水果人员": "Fruit_Cutting_Staff",
+    "切水果、煮茶人员": "Fruit_Cutting_and_Tea_Brewing_Staff",
+    "凉菜摊位": "Cold_Dish_Station"
+  }
+}

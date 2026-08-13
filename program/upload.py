@@ -24,7 +24,7 @@ from program.uploading.persistence import (
 )
 from program.uploading.ntfs_repair import (
     NtfsRepairResult, NtfsVolume, discover_ntfs_volumes, parse_lsblk_json,
-    repair_ntfs_volume, repairable_volumes,
+    passwordless_ntfs_repair_helper, repair_ntfs_volume, repairable_volumes,
 )
 from program.uploading.scanning import (
     bag_transfer_plan, disk_uuid, discover_recordings, find_small_bags,
@@ -52,7 +52,8 @@ __all__ = [
     "discover_recordings", "execute_upload_task", "find_small_bags",
     "format_size", "inspect_recording", "list_media_disks",
     "NtfsRepairResult", "NtfsVolume", "discover_ntfs_volumes",
-    "parse_lsblk_json", "repair_ntfs_volume", "repairable_volumes",
+    "parse_lsblk_json", "passwordless_ntfs_repair_helper",
+    "repair_ntfs_volume", "repairable_volumes",
     "load_device_station_map",
     "normalize_date", "parse_size_to_bytes", "read_process_output",
     "recognize_device_station", "remote_directory", "ssh_control_path", "stop_process",

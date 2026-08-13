@@ -48,9 +48,12 @@ class ExtractOptions:
     video_height: int = 1080
     video_encoder: str = "h264_nvenc"
     video_preset: str = "p1"
+    video_pixel_format: str = "yuv420p"
+    video_crf: int = 17
     default_fps: float = 30.0
     max_match_delta_ms: float = 50.0
     max_frames: int | None = None
+    force: bool = False
 
 
 _INVALID_PATH_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -89,6 +92,18 @@ def output_directory_for_bag(
     if store_station and date:
         return output_root / store_station / date / bag_path.stem
     return output_root / bag_path.stem
+
+
+def raw_data_directory_for_bag(bag_path: Path) -> Path:
+    """Return the in-place ``raw_data`` directory for one Bag.
+
+    The production recording layout keeps one Bag and its aligned export in
+    ``camera_* / raw_data``. When a Bag has already been placed there, its
+    parent is the output directory. For a Bag still in the camera directory,
+    create the ``raw_data`` child for the export without moving the source Bag.
+    """
+    bag = bag_path.expanduser().resolve()
+    return bag.parent if bag.parent.name.lower() == "raw_data" else bag.parent / "raw_data"
 
 
 def find_intrinsics_file(bag_path: Path) -> Path | None:
@@ -677,6 +692,8 @@ def _write_rgb_video(
     fps: float,
     encoder: str,
     preset: str,
+    pixel_format: str,
+    crf: int,
     progress: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     if frame_count <= 0:
@@ -707,25 +724,31 @@ def _write_rgb_video(
         "-c:v",
         encoder,
     ]
-    if encoder.endswith("_nvenc"):
-        command.extend(["-preset", preset, "-rc", "vbr", "-cq", "23", "-b:v", "0"])
-    elif encoder == "libx264":
-        command.extend(["-preset", "ultrafast", "-crf", "23"])
-    command.extend(
-        [
-            "-vf",
-            (
-                f"scale={target_width}:{target_height}:"
-                "flags=lanczos,format=yuv420p"
-            ),
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-y",
-            str(temp_path),
-        ]
-    )
+    if encoder == "mjpeg_copy":
+        # RGB JPEG 已经是可直接复用的 MJPEG 帧。避免再次转成 YUV420，
+        # 这样生成的视频解码后逐帧等同于 RGB JPEG，不会出现色度彩边。
+        command[-1] = "copy"
+        command.extend(["-movflags", "+faststart", "-y", str(temp_path)])
+    else:
+        if encoder.endswith("_nvenc"):
+            command.extend(["-preset", preset, "-rc", "vbr", "-cq", "23", "-b:v", "0"])
+        elif encoder == "libx264":
+            command.extend(["-preset", preset, "-crf", str(crf)])
+        command.extend(
+            [
+                "-vf",
+                (
+                    f"scale={target_width}:{target_height}:"
+                    f"flags=lanczos,format={pixel_format}"
+                ),
+                "-pix_fmt",
+                pixel_format,
+                "-movflags",
+                "+faststart",
+                "-y",
+                str(temp_path),
+            ]
+        )
 
     command[1:1] = [
         "-progress",
@@ -766,7 +789,11 @@ def _write_rgb_video(
         "content": "rgb",
         "source": "rgb_jpeg_sequence",
         "encoder": encoder,
-        "preset": preset,
+        "preset": None if encoder == "mjpeg_copy" else preset,
+        "pixel_format": "source_jpeg" if encoder == "mjpeg_copy" else pixel_format,
+        "crf": crf if encoder == "libx264" else None,
+        "codec": "mjpeg" if encoder == "mjpeg_copy" else None,
+        "lossless_from_rgb_jpeg": encoder == "mjpeg_copy",
         "width": target_width,
         "height": target_height,
         "fps": fps,
@@ -818,6 +845,31 @@ def extract_bag(
         if output_dir_override is not None
         else output_directory_for_bag(bag_path, output_root, batch_config)
     )
+    manifest_path = output_dir / "manifest.json"
+    if not options.force and manifest_path.exists():
+        try:
+            with manifest_path.open(encoding="utf-8") as _manifest_fh:
+                _prev_manifest = json.load(_manifest_fh)
+        except (OSError, ValueError):
+            _prev_manifest = None
+        if (
+            _prev_manifest is not None
+            and _prev_manifest.get("status") == "succeeded"
+            and int(_prev_manifest.get("matched_frames") or 0) > 0
+            and _prev_manifest.get("input_bag") == str(bag_path)
+            and (
+                _prev_manifest.get("source_bag_size_bytes") is None
+                or int(_prev_manifest["source_bag_size_bytes"])
+                == bag_path.stat().st_size
+            )
+        ):
+            if progress is not None:
+                progress(
+                    f"跳过已成功：{bag_path.name}"
+                    f"（{_prev_manifest.get('matched_frames')} 帧，未重算）",
+                    None,
+                )
+            return {**_prev_manifest, "skipped": True}
     rgb_dir = output_dir / "rgb"
     depth_dir = output_dir / "depth"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1003,7 +1055,12 @@ def extract_bag(
                 if empty_polls >= 100:
                     if frame_count:
                         break
-                    raise RuntimeError("等待 RGB-D frameset 超时")
+                    raise RuntimeError(
+                        "等待 RGB-D frameset 超时：SDK 未能从该 bag 解码出任何 RGB-D 帧"
+                        "（playback 处于 PLAYING 但连续约 10s 无帧输出）。"
+                        "通常意味着 bag 索引区损坏或 COLOR/DEPTH 流不完整，"
+                        "请核查录制文件本身（必要时重新录制/导出）。"
+                    )
                 continue
 
             color = frames.get_color_frame()
@@ -1191,14 +1248,13 @@ def extract_bag(
                 output_dir,
                 options,
                 progress=progress,
-                progress_start=imu_start,
                 progress_end=imu_end,
                 cancel_event=cancel_event,
                 pause_event=pause_event,
             )
 
         if options.write_rgb_video:
-            report("正在使用 NVENC 生成独立 RGB 视频", video_start)
+            report("正在生成独立 RGB 视频", video_start)
             video_metadata = _write_rgb_video(
                 rgb_dir,
                 output_dir / "rgb.mp4",
@@ -1208,6 +1264,8 @@ def extract_bag(
                 fps=source_fps,
                 encoder=options.video_encoder,
                 preset=options.video_preset,
+                pixel_format=options.video_pixel_format,
+                crf=options.video_crf,
                 progress=(
                     lambda fraction: report(
                         f"正在生成 RGB 视频：{fraction * 100:.1f}%",
@@ -1292,6 +1350,7 @@ def extract_bag(
         "duration_ms": duration_ms,
         "elapsed_seconds": round(elapsed_seconds, 3),
         "matched_frames": frame_count,
+        "source_bag_size_bytes": bag_path.stat().st_size,
         "rejected_framesets": rejected_count,
         "rgb_size": list(rgb_size) if rgb_size else None,
         "source_depth_size": (
@@ -1454,12 +1513,14 @@ def _extract_bag_process(
     batch_config: BatchConfig | None,
     cancel_event: Any,
     pause_event: Any,
+    output_dir_override: str | None = None,
 ) -> dict[str, Any]:
     return extract_bag(
         Path(bag_path),
         Path(output_root),
         options,
         batch_config=batch_config,
+        output_dir_override=(Path(output_dir_override) if output_dir_override else None),
         cancel_event=cancel_event,
         pause_event=pause_event,
     )
@@ -1475,16 +1536,36 @@ def extract_many(
     cancel_event: threading.Event | None = None,
     pause_event: threading.Event | None = None,
     bag_completed: BagCompletedCallback | None = None,
+    raw_data_output: bool = False,
 ) -> list[dict[str, Any]]:
     options = _coerce_options(options)
     bags = [Path(path) for path in bag_paths]
     if not bags:
         return []
+
+    output_overrides = (
+        [raw_data_directory_for_bag(path) for path in bags]
+        if raw_data_output
+        else [None] * len(bags)
+    )
+    if raw_data_output:
+        duplicate_targets = {
+            str(path)
+            for path in output_overrides
+            if path is not None and sum(candidate == path for candidate in output_overrides) > 1
+        }
+        if duplicate_targets:
+            formatted = "、".join(sorted(duplicate_targets))
+            raise ValueError(
+                "raw_data 输出模式要求每个 Bag 使用独立的 raw_data 目录："
+                f"{formatted}"
+            )
+
     worker_count = min(options.bag_workers, len(bags))
 
     if worker_count == 1:
         results: list[dict[str, Any]] = []
-        for bag_path in bags:
+        for bag_path, output_dir_override in zip(bags, output_overrides, strict=True):
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("用户停止任务")
             manifest = extract_bag(
@@ -1493,6 +1574,7 @@ def extract_many(
                 options,
                 batch_config=batch_config,
                 progress=progress,
+                output_dir_override=output_dir_override,
                 cancel_event=cancel_event,
                 pause_event=pause_event,
             )
@@ -1523,8 +1605,11 @@ def extract_many(
                     batch_config,
                     shared_cancel,
                     shared_pause,
+                    str(output_dir_override) if output_dir_override is not None else None,
                 ): (index, bag_path)
-                for index, bag_path in enumerate(bags)
+                for index, (bag_path, output_dir_override) in enumerate(
+                    zip(bags, output_overrides, strict=True)
+                )
             }
             pending = set(future_map)
             if progress is not None:

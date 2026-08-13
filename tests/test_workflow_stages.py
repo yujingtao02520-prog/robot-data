@@ -199,6 +199,30 @@ class WorkflowStageTests(unittest.TestCase):
             self.assertIn("测试摊位", html)
             self.assertTrue(report.is_file())
 
+    def test_legacy_report_recognizes_store_without_shijijingyuan_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            session = (
+                source
+                / "住宿和餐饮业"
+                / "餐饮业"
+                / "饮料及冷饮服务"
+                / "其他饮料及冷饮服务"
+                / "北京合生汇拧季柠檬茶店"
+                / "其他调酒和茶艺人员"
+                / "切水果人员"
+                / "2026.8.7"
+                / "camera_glove_recording_20260807_100137"
+            )
+            session.mkdir(parents=True)
+            (session / "camera_1_rgb_depth_001.bag").write_bytes(b"bag")
+
+            data = collect_report_data(source)
+
+            self.assertEqual(data["routes"][0]["store"], "北京合生汇拧季柠檬茶店")
+            self.assertEqual(data["routes"][0]["station"], "切水果人员")
+            self.assertEqual(data["routes"][0]["date"], "2026-08-07")
+
     def test_analysis_stage_does_not_require_incoming_mount(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -266,4 +290,3 @@ class WorkflowStageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

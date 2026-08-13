@@ -107,6 +107,8 @@ class UploadPage(QWidget):
         self.tasks: list[UploadTask] = []
         self.scan_worker: RecordingScanWorker | None = None
         self.worker: UploadQueueWorker | None = None
+        self.runtime_client = None  # 由 MainWindow 注入；可用时优先走 daemon
+        self._daemon_running = False
         self._next_task_id = 1
         self._upload_lock = UploadInstanceLock()
         self._history_rows: list[dict[str, str]] = []
@@ -422,6 +424,47 @@ class UploadPage(QWidget):
         settings.validate()
         return settings
 
+    # ---- daemon 运行时（runtime_client 可用时优先；不可用回退本地 worker）----
+    def _runtime_ready(self) -> bool:
+        client = self.runtime_client
+        return client is not None and getattr(client, "is_connected", False)
+
+    def _daemon_command(self, type_, data=None, *, timeout=5.0):
+        if not self._runtime_ready():
+            return None
+        return self.runtime_client.send_command(type_, data or {}, timeout=timeout)
+
+    def _on_snapshot(self, data: dict) -> None:
+        """daemon 的 query_state/重连快照：合并重建 tasks 镜像。
+
+        daemon 返回的任务以其为准；本地已加入但尚未送入 daemon 的任务必须保留，
+        否则每次重连（launcher 心跳剔除、launcher 重启等）都会把用户刚扫描
+        加入的队列清空。daemon 侧已丢失的非 pending 任务标记为 interrupted，
+        避免留下永远等不到状态更新的僵尸行。
+        """
+        daemon_tasks = [UploadTask.from_snapshot(s) for s in (data or {}).get("tasks", [])]
+        daemon_ids = {task.task_id for task in daemon_tasks}
+        kept: list[UploadTask] = []
+        for task in self.tasks:
+            if task.task_id in daemon_ids:
+                continue
+            if task.status != "pending":
+                task.status = "interrupted"
+                task.error = task.error or "上传守护进程已丢失该任务，请移除后重新加入队列"
+            kept.append(task)
+        self.tasks = daemon_tasks + kept
+        if self.tasks:
+            self._next_task_id = max(self._next_task_id, max(t.task_id for t in self.tasks) + 1)
+        self._reload_ledger()
+        self._refresh_queue()
+        self._refresh_history()
+
+    def _reload_ledger(self) -> None:
+        try:
+            self.ledger.reload()
+        except Exception:
+            pass
+
     def _choose_recording(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择录制目录", "")
         if not path:
@@ -652,6 +695,8 @@ class UploadPage(QWidget):
         station_by_path = station_by_path or {}
         device_station_map = load_device_station_map()
         comment = comment_override or self.comment_edit.text().strip()
+        if self._runtime_ready():
+            self._reload_ledger()
         existing = {str(task.source_path.resolve()) for task in self.tasks}
         completed = self.ledger.completed_paths()
         added = duplicate = done = 0
@@ -681,7 +726,11 @@ class UploadPage(QWidget):
                     filtered_bags=info.small_bag_count,
                 )
             self.tasks.append(task)
-            self.ledger.upsert(task)
+            if self._runtime_ready():
+                if self._daemon_running:
+                    self._daemon_command("upload.add_task", {"task": task.snapshot()})
+            else:
+                self.ledger.upsert(task)
             self._next_task_id += 1
             existing.add(source)
             added += 1
@@ -755,6 +804,14 @@ class UploadPage(QWidget):
     def _remove_selected(self) -> None:
         if self.is_running():
             return
+        if self._runtime_ready():
+            ids = [self.tasks[row].task_id for row in self._selected_rows()]
+            self._daemon_command("upload.remove_tasks", {"task_ids": ids})
+            self.tasks[:] = [t for t in self.tasks if t.task_id not in ids]
+            self._refresh_queue()
+            self._refresh_disk_combo(update_status=False)
+            self._refresh_history()
+            return
         for row in sorted(self._selected_rows(), reverse=True):
             task = self.tasks.pop(row)
             task.status = "cancelled"
@@ -767,6 +824,20 @@ class UploadPage(QWidget):
 
     def _retry_failed(self) -> None:
         selected = self._selected_rows()
+        if self._runtime_ready():
+            ids = [self.tasks[row].task_id for row in selected] if selected else None
+            self._daemon_command("upload.retry", {"task_ids": ids})
+            for row, task in enumerate(self.tasks):
+                if task.status in {"failed", "cancelled", "interrupted"} and (
+                    not selected or row in selected
+                ):
+                    task.status = "pending"
+                    task.progress = 0
+                    task.error = ""
+                    task.current_file = ""
+                    task.ended_at = ""
+            self._refresh_queue()
+            return
         retried: list[int] = []
         for row, task in enumerate(self.tasks):
             if task.status in {"failed", "cancelled", "interrupted"} and (
@@ -810,6 +881,29 @@ class UploadPage(QWidget):
         scope = selected_pending if selected_only else {task.task_id for task in pending}
         if not scope:
             QMessageBox.information(self, "没有任务", "当前没有待上传任务。")
+            return
+        if self._runtime_ready():
+            try:
+                settings = self._settings()
+            except Exception as exc:
+                QMessageBox.warning(self, "上传配置无效", str(exc))
+                return
+            self._set_running(True)
+            self._daemon_running = True
+            mode = "仅上传选中" if selected_only else "全部待上传"
+            result = self._daemon_command("upload.start_queue", {
+                "settings": settings.to_dict(),
+                "tasks": [t.snapshot() for t in self.tasks if t.status == "pending"],
+                "approved_ids": sorted(approved_ids) if approved_ids else None,
+            })
+            if not (isinstance(result, dict) and result.get("ok")):
+                self._daemon_running = False
+                self._set_running(False)
+                QMessageBox.critical(self, "启动失败", "上传守护进程未响应或拒绝启动。")
+                return
+            self.log.appendPlainText(f"开始{mode}：已交给上传守护进程。")
+            self.scheduler_label.setText(f"调度启动中 · {mode}")
+            self._update_dashboard()
             return
         if not self._upload_lock.acquire():
             QMessageBox.critical(
@@ -912,6 +1006,7 @@ class UploadPage(QWidget):
 
     def _worker_finished(self) -> None:
         self._set_running(False)
+        self._daemon_running = False
         worker = self.worker
         self.worker = None
         self._upload_lock.release()
@@ -921,6 +1016,10 @@ class UploadPage(QWidget):
             worker.deleteLater()
 
     def _pause(self) -> None:
+        if self._runtime_ready():
+            ids = self._selected_ids() or {t.task_id for t in self.tasks if t.status == "running"}
+            self._daemon_command("upload.pause", {"task_ids": list(ids)})
+            return
         if self.worker:
             ids = self._selected_ids() or {
                 task.task_id for task in self.tasks if task.status == "running"
@@ -928,6 +1027,10 @@ class UploadPage(QWidget):
             self.worker.pause_tasks(ids)
 
     def _resume(self) -> None:
+        if self._runtime_ready():
+            ids = self._selected_ids() or {t.task_id for t in self.tasks if t.status == "paused"}
+            self._daemon_command("upload.resume", {"task_ids": list(ids)})
+            return
         if self.worker:
             ids = self._selected_ids() or {
                 task.task_id for task in self.tasks if task.status == "paused"
@@ -935,29 +1038,55 @@ class UploadPage(QWidget):
             self.worker.resume_tasks(ids)
 
     def _pause_all(self) -> None:
+        if self._runtime_ready():
+            self._daemon_command("upload.pause_all", {})
+            self.scheduler_label.setText("调度已暂停")
+            self._update_dashboard()
+            return
         if self.worker:
             self.worker.pause_all()
             self.scheduler_label.setText("调度已暂停")
             self._update_dashboard()
 
     def _resume_all(self) -> None:
+        if self._runtime_ready():
+            self._daemon_command("upload.resume_all", {})
+            self.scheduler_label.setText("调度运行中")
+            self._update_dashboard()
+            return
         if self.worker:
             self.worker.resume_all()
             self.scheduler_label.setText("调度运行中")
             self._update_dashboard()
 
     def _safe_stop(self) -> None:
+        if self._runtime_ready():
+            self.scheduler_label.setText("正在安全停止…")
+            self._daemon_command("upload.safe_stop", {})
+            return
         if self.worker:
             self.scheduler_label.setText("正在安全停止…")
             self.worker.safe_stop()
 
     def _parallel_changed(self, value: int) -> None:
+        if self._runtime_ready():
+            self._daemon_command("upload.set_max_parallel", {"value": value})
+            self.log.appendPlainText(f"并发上限已调整为 {value}")
+            self._update_dashboard()
+            return
         if self.worker:
             self.worker.set_max_parallel(value)
             self.log.appendPlainText(f"并发上限已调整为 {value}")
         self._update_dashboard()
 
     def _cancel(self) -> None:
+        if self._runtime_ready():
+            ids = self._selected_ids()
+            if not ids:
+                QMessageBox.information(self, "选择任务", "请先选择要取消的任务。")
+                return
+            self._daemon_command("upload.cancel", {"task_ids": list(ids)})
+            return
         if not self.worker:
             return
         ids = self._selected_ids()
@@ -1128,6 +1257,8 @@ class UploadPage(QWidget):
         return [self._history_rows[index] for index in indices if 0 <= index < len(self._history_rows)]
 
     def _restore_history_rows(self, rows: list[dict[str, str]], *, recoverable_only: bool) -> None:
+        if self._runtime_ready():
+            self._reload_ledger()
         existing = {str(task.source_path.resolve()) for task in self.tasks}
         completed = self.ledger.completed_paths()
         added = skipped = corrected = 0
@@ -1184,7 +1315,11 @@ class UploadPage(QWidget):
                 skipped += 1
                 continue
             self.tasks.append(task)
-            self.ledger.upsert(task)
+            if self._runtime_ready():
+                if self._daemon_running:
+                    self._daemon_command("upload.add_task", {"task": task.snapshot()})
+            else:
+                self.ledger.upsert(task)
             self._next_task_id += 1
             existing.add(resolved)
             added += 1
@@ -1195,7 +1330,7 @@ class UploadPage(QWidget):
         self.log.appendPlainText(
             f"历史恢复：新增 {added}，跳过 {skipped}，按旧台账修正摊位 {corrected}。"
         )
-        if self.worker and added:
+        if added and (self.worker or self._daemon_running):
             self.scheduler_label.setText("调度运行中 · 已加入恢复任务")
 
     def _restore_selected_history(self) -> None:
@@ -1215,6 +1350,15 @@ class UploadPage(QWidget):
         )
         if not path:
             return
+        if self._runtime_ready():
+            result = self._daemon_command("upload.merge_ledger", {"source_path": path})
+            added = result.get("added", 0) if isinstance(result, dict) else 0
+            skipped = result.get("skipped", 0) if isinstance(result, dict) else 0
+            self._reload_ledger()
+            self._next_task_id = max(self._next_task_id, self.ledger.next_task_id())
+            self._refresh_history()
+            QMessageBox.information(self, "台账合并完成", f"新增 {added} 条，重复跳过 {skipped} 条。")
+            return
         try:
             added, skipped = self.ledger.merge_from(Path(path))
         except Exception as exc:
@@ -1233,13 +1377,30 @@ class UploadPage(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ledger.path)))
 
     def is_running(self) -> bool:
+        if self._runtime_ready():
+            return self._daemon_running
         return self.worker is not None and self.worker.isRunning()
 
     def cancel_all(self) -> None:
+        if self._runtime_ready():
+            self._daemon_command("upload.cancel_all", {})
+            return
         if self.worker:
             self.worker.cancel_all()
 
     def safe_stop_and_wait(self, timeout_ms: int = 5000) -> bool:
+        if self._runtime_ready():
+            if not self._daemon_running:
+                return True
+            self._daemon_command("upload.safe_stop", {})
+            import time as _time
+            deadline = _time.time() + timeout_ms / 1000.0
+            while _time.time() < deadline:
+                state = self._daemon_command("upload.query_state", timeout=1.0)
+                if isinstance(state, dict) and not state.get("worker_alive", False):
+                    return True
+                _time.sleep(0.2)
+            return False
         if not self.worker:
             return True
         self.worker.safe_stop()

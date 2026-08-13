@@ -36,9 +36,19 @@ from program.upload import (
     remote_directory,
     upload_task_from_row,
 )
+from program.uploading.models import STATION_BY_ID
 
 
 class UploadBackendTest(unittest.TestCase):
+    def test_ningji_hopson_one_station_uses_beverage_tree(self) -> None:
+        station = STATION_BY_ID["9"]
+        self.assertEqual(station.name, "北京合生汇拧季柠檬茶店- 切水果人员")
+        self.assertEqual(
+            station.relative_path,
+            "住宿和餐饮业/餐饮业/饮料及冷饮服务/其他饮料及冷饮服务/"
+            "北京合生汇拧季柠檬茶店/其他调酒和茶艺人员/切水果人员",
+        )
+
     def test_legacy_backend_imports_point_to_split_modules(self) -> None:
         import program.upload as facade
         from program.uploading.models import UploadTask as ModelUploadTask

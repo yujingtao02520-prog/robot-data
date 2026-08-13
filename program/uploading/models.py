@@ -1,7 +1,7 @@
 """上传领域模型、摊位映射与通用格式规则。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import date, datetime
 import json
 import os
@@ -66,6 +66,12 @@ STATIONS = (
         "还湘（世纪金源店）- 切菜2号员工（左）",
         "住宿和餐饮业/餐饮业/正餐服务/正餐服务/还湘（世纪金源店）/"
         "其他中餐烹饪人员/切菜2号员工（左）",
+    ),
+    Station(
+        "9",
+        "北京合生汇拧季柠檬茶店- 切水果人员",
+        "住宿和餐饮业/餐饮业/饮料及冷饮服务/其他饮料及冷饮服务/"
+        "北京合生汇拧季柠檬茶店/其他调酒和茶艺人员/切水果人员",
     ),
 )
 STATION_BY_ID = {station.station_id: station for station in STATIONS}
@@ -363,6 +369,21 @@ class UploadSettings:
     def ssh_transport(self) -> str:
         return shlex.join(self.ssh_arguments())
 
+    def to_dict(self) -> dict[str, object]:
+        """序列化为可经 IPC 传输的 dict（ledger_path 转 str 以可 JSON）。"""
+        payload = asdict(self)
+        payload["ledger_path"] = str(payload["ledger_path"])
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> UploadSettings:
+        """to_dict 的逆；忽略未知字段，兼容后续新增字段。"""
+        names = {f.name for f in fields(cls)}
+        kwargs = {k: v for k, v in data.items() if k in names}
+        if "ledger_path" in kwargs:
+            kwargs["ledger_path"] = Path(str(kwargs["ledger_path"]))
+        return cls(**kwargs)
+
 
 @dataclass
 class UploadTask:
@@ -429,6 +450,21 @@ class UploadTask:
             "started_at": self.started_at,
             "ended_at": self.ended_at,
         }
+
+    @classmethod
+    def from_snapshot(cls, data: dict[str, object]) -> UploadTask:
+        """snapshot() 的逆，用于从 IPC 事件/台账重建任务。
+
+        忽略 snapshot 里派生的 station_name（由 station_id 计算），以及
+        snapshot 可能新增、但本类尚未识别的字段。
+        """
+        names = {f.name for f in fields(cls)}
+        kwargs = {k: v for k, v in data.items() if k in names}
+        if "source_path" in kwargs:
+            kwargs["source_path"] = Path(str(kwargs["source_path"]))
+        return cls(**kwargs)
+
+
 @dataclass(frozen=True)
 class DiskTag:
     """U 盘的批次标签：别名 + 备注。同一内容周期内按 UUID 复用。"""

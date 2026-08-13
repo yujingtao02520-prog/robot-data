@@ -1,6 +1,9 @@
 """未挂载 USB NTFS 盘的一键检查、修复和挂载对话框。"""
 from __future__ import annotations
 
+from pathlib import Path
+import subprocess
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -17,7 +20,12 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from program.upload import NtfsVolume, discover_ntfs_volumes, format_size
+from program.upload import (
+    NtfsVolume,
+    discover_ntfs_volumes,
+    format_size,
+    passwordless_ntfs_repair_helper,
+)
 from program.gui.upload.repair_worker import NtfsRepairWorker
 
 
@@ -75,6 +83,9 @@ class NtfsRepairDialog(QDialog):
         self.select_button = QPushButton("全选可修复盘", self)
         self.select_button.clicked.connect(self._select_repairable)
         row.addWidget(self.select_button)
+        self.passwordless_button = QPushButton("", self)
+        self.passwordless_button.clicked.connect(self._install_passwordless_helper)
+        row.addWidget(self.passwordless_button)
         row.addStretch(1)
         self.repair_button = QPushButton("自动检查、修复并挂载", self)
         self.repair_button.setObjectName("primaryButton")
@@ -84,6 +95,62 @@ class NtfsRepairDialog(QDialog):
         self.button_box.rejected.connect(self.reject)
         row.addWidget(self.button_box)
         layout.addLayout(row)
+        self._update_passwordless_state()
+
+    def _update_passwordless_state(self) -> None:
+        enabled = passwordless_ntfs_repair_helper() is not None
+        self.passwordless_button.setText(
+            "免密修复已启用" if enabled else "启用免密修复（仅授权一次）"
+        )
+        self.passwordless_button.setEnabled(not enabled)
+
+    def _install_passwordless_helper(self) -> None:
+        installer = (
+            Path(__file__).resolve().parents[3]
+            / "tools"
+            / "install_ntfs_repair_helper.sh"
+        )
+        if not installer.is_file():
+            QMessageBox.warning(self, "缺少安装组件", f"未找到：{installer}")
+            return
+        answer = QMessageBox.question(
+            self,
+            "启用免密 NTFS 修复",
+            "安装过程只需输入这一次管理员密码。之后程序仅能免密修复"
+            "未挂载、可写、具有唯一 UUID 的 USB NTFS 分区；内部磁盘仍会被拒绝。\n\n"
+            "现在安装吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            completed = subprocess.run(
+                [str(installer)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            QMessageBox.warning(self, "安装失败", str(exc))
+            return
+        if completed.returncode != 0 or passwordless_ntfs_repair_helper() is None:
+            detail = "\n".join((completed.stdout or "").splitlines()[-6:])
+            QMessageBox.warning(
+                self,
+                "安装失败",
+                detail or f"安装程序退出码：{completed.returncode}",
+            )
+            return
+        self._update_passwordless_state()
+        QMessageBox.information(
+            self,
+            "安装完成",
+            "受限免密修复组件已启用；以后修复 USB NTFS 盘无需再输入密码。",
+        )
 
     def _refresh(self) -> None:
         if self.worker is not None and self.worker.isRunning():
@@ -152,12 +219,18 @@ class NtfsRepairDialog(QDialog):
         if not uuids:
             QMessageBox.information(self, "未选择磁盘", "请选择至少一个可修复的USB盘。")
             return
+        authorization_note = (
+            "过程中请勿拔盘或断电。已启用受限免密修复。\n\n继续吗？"
+            if passwordless_ntfs_repair_helper() is not None
+            else "过程中请勿拔盘或断电。系统将弹出管理员密码窗口；"
+            "也可先点击“启用免密修复”。\n\n继续吗？"
+        )
         answer = QMessageBox.warning(
             self,
             "确认修复 NTFS",
             f"将依次检查并修复 {len(uuids)} 个未挂载USB NTFS分区。\n\n"
             "此操作会在只读检查通过后修改NTFS基础元数据并清除脏标记；"
-            "过程中请勿拔盘或断电。系统将弹出管理员密码窗口。\n\n继续吗？",
+            + authorization_note,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
@@ -177,12 +250,19 @@ class NtfsRepairDialog(QDialog):
     def _set_running(self, running: bool) -> None:
         self.refresh_button.setEnabled(not running)
         self.select_button.setEnabled(not running)
+        self.passwordless_button.setEnabled(
+            not running and passwordless_ntfs_repair_helper() is None
+        )
         self.repair_button.setEnabled(not running)
         close_button = self.button_box.button(QDialogButtonBox.StandardButton.Close)
         if close_button is not None:
             close_button.setEnabled(not running)
         self.status.setText(
-            "正在修复；请在系统授权窗口输入本机管理员密码，期间不要拔盘。"
+            (
+                "正在通过受限免密助手修复，期间不要拔盘。"
+                if passwordless_ntfs_repair_helper() is not None
+                else "正在修复；请在系统授权窗口输入本机管理员密码，期间不要拔盘。"
+            )
             if running
             else self.status.text()
         )

@@ -26,6 +26,8 @@ tests/camera_1_rgb_depth_010/
 alignment_checks/*.jpg
 alignment_checks/performance_runs/
 alignment_checks/workflow_experiment/
+local_bench/
+local_pipeline_staging/
 
 # Runtime logs and patch leftovers
 Log/

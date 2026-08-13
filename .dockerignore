@@ -19,6 +19,8 @@ reports
 deliverables
 
 public-report-site
+local_pipeline_staging
+local_bench
 
 *.bag
 *.mp4

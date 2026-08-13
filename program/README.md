@@ -46,6 +46,11 @@ python -m program extract INPUT.bag \
   --output "intermediate/smoke" --max-frames 60
 ```
 
+# 服务器数据布局：结果直接写入每个 Bag 同级的 raw_data 目录
+# 已位于 raw_data 的 Bag 会原地更新 rgb/、depth/、rgb.mp4、imu.csv 和 manifest.json。
+python -m program extract RAW_DATA/camera_1_rgb_depth_001.bag \
+  --raw-data-output --video-encoder libx264 --video-preset ultrafast
+
 ## 代码模块结构
 
 程序入口和操作方式不变，内部按职责拆分：
@@ -83,6 +88,7 @@ GUI 左侧的“00 数据上传”已整合旧 `upload_tui.py` 的生产流程�
 - `--playback-rate {1,2,4}`：SDK Bag 回放倍率；
 - `--workers {1,2,3,4}`：独立 Bag 进程数；
 - `--depth-chunk-frames`：每个 NPZ 的帧数，默认 30；
+- `--raw-data-output`：将每个 Bag 的结果直接写入同级 `raw_data`；此模式不填写 `--output`。
 - `--npz-compression-level`：Deflate 级别，默认 1；
 - `--npz-workers`：每 Bag 的 NPZ 压缩线程数，默认 2；
 - `--video-width/--video-height`：RGB 视频尺寸，默认 1920×1080；

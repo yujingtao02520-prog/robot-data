@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from program.upload import repair_ntfs_volume
+from program.upload import passwordless_ntfs_repair_helper, repair_ntfs_volume
 
 
 class NtfsRepairWorker(QThread):
-    """串行修复选中的 NTFS 卷；管理员授权窗口由 pkexec 提供。"""
+    """串行修复选中的 NTFS 卷；优先使用受限免密助手。"""
 
     message = pyqtSignal(str)
     volume_finished = pyqtSignal(str, bool, str)
@@ -23,6 +23,7 @@ class NtfsRepairWorker(QThread):
             try:
                 result = repair_ntfs_volume(
                     uuid,
+                    privileged_helper=passwordless_ntfs_repair_helper(),
                     progress=lambda text, current=uuid: self.message.emit(
                         f"[{current}] {text}"
                     ),

@@ -120,6 +120,59 @@ class NtfsRepairBackendTest(unittest.TestCase):
         self.assertEqual(result.mountpoint, "/media/user/USB-UUID")
 
     @patch("program.uploading.ntfs_repair.shutil.which", return_value="/usr/bin/tool")
+    def test_repair_uses_uuid_scoped_passwordless_helper(self, _which) -> None:
+        unmounted = NtfsVolume(
+            device=Path("/dev/sdz1"),
+            uuid="USB-UUID",
+            model="External SSD",
+            serial="USB123",
+            size_bytes=1000,
+            transport="usb",
+        )
+        mounted = NtfsVolume(
+            device=Path("/dev/sdz1"),
+            uuid="USB-UUID",
+            model="External SSD",
+            serial="USB123",
+            size_bytes=1000,
+            transport="usb",
+            mountpoints=("/media/user/USB-UUID",),
+        )
+        states = iter(([unmounted], [unmounted], [unmounted], [mounted]))
+        commands: list[list[str]] = []
+
+        def runner(command: list[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, "OK")
+
+        result = repair_ntfs_volume(
+            "USB-UUID",
+            runner=runner,
+            discoverer=lambda: next(states),
+            privileged_helper=Path("/usr/local/libexec/litchi-ntfs-repair"),
+        )
+
+        self.assertEqual(
+            commands,
+            [
+                [
+                    "pkexec",
+                    "/usr/local/libexec/litchi-ntfs-repair",
+                    "check",
+                    "USB-UUID",
+                ],
+                [
+                    "pkexec",
+                    "/usr/local/libexec/litchi-ntfs-repair",
+                    "repair",
+                    "USB-UUID",
+                ],
+                ["udisksctl", "mount", "-b", "/dev/sdz1"],
+            ],
+        )
+        self.assertEqual(result.mountpoint, "/media/user/USB-UUID")
+
+    @patch("program.uploading.ntfs_repair.shutil.which", return_value="/usr/bin/tool")
     def test_repair_refuses_mounted_or_internal_volume(self, _which) -> None:
         mounted = NtfsVolume(
             Path("/dev/sdz1"),

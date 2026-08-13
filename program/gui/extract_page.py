@@ -265,6 +265,10 @@ class ExtractPage(QWidget):
         self.imu_check.setChecked(True)
         form.addRow("相机 IMU", self.imu_check)
 
+        self.force_check = QCheckBox("忽略已成功的 manifest，强制重新提取", root)
+        self.force_check.setChecked(False)
+        form.addRow("强制重算", self.force_check)
+
         safe_summary = QLabel(
             "完整性优先建议：1× 回放、单任务 Bag 并发 1；任务队列仍可批量无人值守运行。",
             root,
@@ -439,6 +443,7 @@ class ExtractPage(QWidget):
                 "playback_rate": float(self.playback_rate_combo.currentData()),
                 "bag_workers": self.worker_spin.value(),
                 "write_imu": self.imu_check.isChecked(),
+                "force": self.force_check.isChecked(),
             }
         )
         return ExtractOptions(**values)
