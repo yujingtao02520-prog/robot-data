@@ -1,0 +1,7 @@
+# Runtime dependencies for the align-only Docker image (Dockerfile.align).
+# The extract path has no GUI surface, so it uses opencv-python-headless and
+# pulls no PyQt6 — unlike requirements-docker.txt which builds upload-and-align.
+# The Orbbec Python extension is vendored under tools/orbbec_loader/third_party,
+# so do not install a second SDK wheel here either.
+numpy==1.26.4
+opencv-python-headless==4.11.0.86

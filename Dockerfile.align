@@ -1,0 +1,70 @@
+# Align-only image (the "align" half of upload-and-align): runs
+# `python -m program extract` directly against local bags on the server, with
+# no upload/pull/push-back. Carves the extract path
+# out of the full upload-and-align image (see ./Dockerfile) and strips
+# everything extract doesn't need: PyQt6, the Qt6/X11 GUI library set, libusb,
+# and the GUI/runtime/uploading source. The extract import closure touches only
+# extractor / batch_config / depth_visualization / html_report / workflow*,
+# uses opencv-python-headless (no highgui calls), and reaches the Orbbec SDK via
+# tools/orbbec_loader.runtime.add_local_sdk_to_path().
+FROM python:3.10.20-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=10
+
+# ffmpeg brings ffmpeg/ffprobe and both the libx264 and h264_nvenc encoder
+# frontends; the NVENC host driver + libnvidia-encode are injected by the
+# NVIDIA container runtime at run time (--gpus all). libglib2.0-0 is the one
+# shared lib opencv-python-headless still dlopens.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        ffmpeg \
+        libglib2.0-0 \
+        tini \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements-align.txt ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install --upgrade --retries 10 --timeout 120 "pip==26.1.1" \
+    && python -m pip install --retries 10 --timeout 120 \
+        --requirement requirements-align.txt
+
+# program/ is copied wholesale. The extract import closure only touches
+# extractor / batch_config / depth_visualization / html_report / workflow*;
+# gui/, runtime/, uploading/ source rides along but is inert here — extract
+# never imports them, and they cannot run without PyQt6/rsync anyway.
+COPY program ./program
+COPY configs ./configs
+# extract reaches the Orbbec SDK via tools.orbbec_loader.runtime, and lazily
+# imports tools.imu_exporter.exporter at the IMU-export stage.
+COPY tools/orbbec_loader ./tools/orbbec_loader
+COPY tools/imu_exporter ./tools/imu_exporter
+COPY tools/check_docker_environment.py ./tools/check_docker_environment.py
+
+# Orbbec SDK writes a relative Log/ directory by default; keep it writable
+# when the container runs with the host UID/GID instead of root.
+RUN mkdir -p /app/Log \
+    && chmod 1777 /app/Log
+
+# The vendored Orbbec extension is specifically CPython 3.10, Linux x86_64.
+# --no-gui skips the PyQt6 check (this image has no GUI surface). GPU checks
+# are warnings during build (no device present) and only become failures when
+# the server re-runs this tool with --require-gpu at deploy time.
+RUN test "$(uname -m)" = "x86_64" \
+    && test -f tools/orbbec_loader/third_party/pyorbbecsdk/pyorbbecsdk.cpython-310-x86_64-linux-gnu.so \
+    && python tools/check_docker_environment.py --no-gui
+
+# ENTRYPOINT is tini only — same convention as upload-and-align — so the caller
+# passes the full `python -m program ...` command. This keeps local_parse_pipeline.py
+# (which runs `docker run <image> python -m program extract ...`) working unchanged
+# against either image. CMD is a no-op default for `docker run <image>` with no args:
+#   docker run ... <image> python -m program extract <bags> --output ... [--video-encoder h264_nvenc]
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["python", "-m", "program"]

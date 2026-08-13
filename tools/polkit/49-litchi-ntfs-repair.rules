@@ -1,0 +1,11 @@
+polkit.addRule(function(action, subject) {
+    if (
+        action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/local/libexec/litchi-ntfs-repair" &&
+        subject.user == "__LITCHI_AUTHORIZED_USER__" &&
+        subject.local &&
+        subject.active
+    ) {
+        return polkit.Result.YES;
+    }
+});

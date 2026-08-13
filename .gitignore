@@ -5,6 +5,10 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Original data and processing outputs
 original data/
@@ -14,6 +18,7 @@ data/
 intermediate/
 parsed data/
 reports/
+deliverables/
 
 # Local test data and visualization outputs (keep scripts/docs, skip data)
 data_test/
@@ -21,6 +26,8 @@ tests/camera_1_rgb_depth_010/
 alignment_checks/*.jpg
 alignment_checks/performance_runs/
 alignment_checks/workflow_experiment/
+local_bench/
+local_pipeline_staging/
 
 # Runtime logs and patch leftovers
 Log/
@@ -31,6 +38,10 @@ Log/
 
 # Editor/user-local files
 .claude/
+.vscode/
 .idea/
 .DS_Store
 *.swp
+
+# Maintained as a separate repository
+public-report-site/

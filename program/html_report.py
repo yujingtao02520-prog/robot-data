@@ -136,6 +136,10 @@ def _legacy_metadata(session: Path) -> tuple[str, str, str]:
             date = f"{match.group(1)}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
             if index:
                 station = session.parts[index - 1]
+            # 新增门店未必带“（世纪金源店）”后缀；旧数据树的稳定层级是
+            # 门店 / 职业中类 / 具体岗位 / 日期 / 录制场次。
+            if store == "未分类" and index >= 3:
+                store = session.parts[index - 3]
     return store, station, date
 
 

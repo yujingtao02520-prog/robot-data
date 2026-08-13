@@ -19,6 +19,7 @@ STORE_WORKSTATION_PRESETS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("还湘", ("配菜工位",)),
     ("霸王茶姬", ("切水果",)),
     ("茶百道", ("切水果煮茶",)),
+    ("北京合生汇拧季柠檬茶店", ("切水果",)),
 )
 
 UNSPECIFIED_WORKSTATION_NAME = "未指定工位"
@@ -100,6 +101,8 @@ class ExtractionOptions:
     video_height: int = 1080
     video_encoder: str = "h264_nvenc"
     video_preset: str = "p1"
+    video_pixel_format: str = "yuv420p"
+    video_crf: int = 17
     default_fps: float = 30.0
     max_match_delta_ms: float = 50.0
     max_frames: int | None = None

@@ -78,6 +78,12 @@ class UploadLedger:
         except OSError:
             return
 
+    def reload(self) -> None:
+        """重读磁盘（daemon 为唯一写者时，GUI 缓存会 stale）。"""
+        with self._lock:
+            self._rows.clear()
+            self._load()
+
     def rows(self) -> list[dict[str, str]]:
         with self._lock:
             return [dict(self._rows[key]) for key in sorted(self._rows)]

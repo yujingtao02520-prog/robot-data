@@ -5,12 +5,13 @@ from pathlib import Path
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QListWidget, QMainWindow,
-    QMessageBox, QStackedWidget, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from program.gui.data_viewer import DataViewerPage
 from program.gui.extract_page import ExtractPage
 from program.gui.overview_page import OverviewPage
+from program.gui.pipeline_page import PipelinePage
 from program.gui.report_page import ReportPage
 from program.gui.upload_page import UploadPage
 from program.gui.workflow_page import WorkflowPage
@@ -21,8 +22,59 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("机器人 RGB-D + IMU 数据工作台")
         self.resize(1480, 900)
+        self.runtime_client = None
         self._build_ui()
         self._apply_style()
+        self._init_runtime()
+
+    def _init_runtime(self) -> None:
+        """连接统一启动器；失败则降级为本地模式（旧上传 worker 照常可用）。
+
+        信号与旧 worker 双路并存：runtime_client 的事件信号也接到 UploadPage
+        的现有槽；Step 7 切换命令路径后再断开旧 worker 的信号。
+        """
+        try:
+            from program.runtime.gui_runtime import RuntimeClient
+
+            client = RuntimeClient(self)
+            if client.connect_to_launcher():
+                self.upload_page.runtime_client = client
+                client.task_updated.connect(self.upload_page._task_updated)
+                client.queue_done.connect(self.upload_page._queue_done)
+                client.scheduler_finished.connect(self.upload_page._worker_finished)
+                client.snapshot_ready.connect(self.upload_page._on_snapshot)
+                client.module_status.connect(self._on_module_status)
+                client.connected_changed.connect(self._on_runtime_conn)
+                self.runtime_client = client
+                self.runtime_status_label.setText("运行时：已连接启动器")
+        except Exception:
+            self.runtime_client = None
+
+    def _on_module_status(self, data: dict) -> None:
+        modules = data.get("modules", []) if isinstance(data, dict) else []
+        parts = [f"{m.get('name', '?')}:{m.get('status', '?')}" for m in modules]
+        if parts:
+            self.runtime_status_label.setText("运行时：" + " · ".join(parts))
+
+    def _on_runtime_conn(self, connected: bool) -> None:
+        self.runtime_status_label.setText(
+            "运行时：已连接启动器" if connected else "运行时：连接断开，重连中…"
+        )
+
+    def _restart_upload(self) -> None:
+        if self.runtime_client is None or not self.runtime_client.is_connected:
+            QMessageBox.information(self, "运行时未连接", "启动器未连接，无法重启上传守护。")
+            return
+        answer = QMessageBox.question(
+            self,
+            "重启上传守护",
+            "将安全停止并重启上传守护进程，在途上传会被中断（可从台账恢复）。继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.runtime_client.send_command("restart_module", {"module": "upload"})
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -49,6 +101,15 @@ class MainWindow(QMainWindow):
         self.navigation.setSpacing(4)
         sidebar_layout.addWidget(self.navigation, 1)
 
+        self.runtime_status_label = QLabel("运行时：未连接", sidebar)
+        self.runtime_status_label.setObjectName("moduleMeta")
+        self.runtime_status_label.setWordWrap(True)
+        sidebar_layout.addWidget(self.runtime_status_label)
+
+        self.restart_upload_button = QPushButton("重启上传守护", sidebar)
+        self.restart_upload_button.clicked.connect(self._restart_upload)
+        sidebar_layout.addWidget(self.restart_upload_button)
+
         safety = QLabel(
             "输入数据默认只读\n报告与处理结果写入指定输出目录",
             sidebar,
@@ -71,6 +132,7 @@ class MainWindow(QMainWindow):
             ("extract", "02  D2C 批量解析", self._build_extract_page()),
             ("report", "03  综合统计报告", self._build_report_page()),
             ("viewer", "04  结果查看", self._build_viewer_page()),
+            ("pipeline", "05  服务器回流解析", self._build_pipeline_page()),
         )
         for key, label, page in pages:
             self.page_indices[key] = self.page_stack.addWidget(page)
@@ -104,6 +166,10 @@ class MainWindow(QMainWindow):
     def _build_extract_page(self) -> ExtractPage:
         self.extract_page = ExtractPage(parent=self)
         return self.extract_page
+
+    def _build_pipeline_page(self) -> PipelinePage:
+        self.pipeline_page = PipelinePage(parent=self)
+        return self.pipeline_page
 
     def _apply_style(self) -> None:
         self.setStyleSheet(
@@ -201,7 +267,11 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.upload_page.is_running():
+        # daemon 路径下上传独立于 GUI，关窗不影响在途上传；仅降级（本地 worker）时拦截。
+        upload_detached = (
+            self.runtime_client is not None and self.runtime_client.is_connected
+        )
+        if not upload_detached and self.upload_page.is_running():
             answer = QMessageBox.question(
                 self,
                 "安全退出上传调度",
@@ -241,6 +311,21 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
+        if self.pipeline_page.is_running():
+            answer = QMessageBox.question(
+                self,
+                "回流解析运行中",
+                "服务器回流解析仍在运行（由本窗口启动）。退出窗口会将其停止；"
+                "流水线支持断点续跑，下次启动自动继续。\n\n停止并退出？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self.pipeline_page.stop_pipeline()
+        if self.runtime_client is not None:
+            self.runtime_client.stop()
         event.accept()
 
 

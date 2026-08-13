@@ -11,9 +11,16 @@ __pycache__
 Log
 original data
 out put
+data restore
 intermediate
-alignment_checks/performance_runs
+alignment_checks
 tests
+reports
+deliverables
+
+public-report-site
+local_pipeline_staging
+local_bench
 
 *.bag
 *.mp4

@@ -7,14 +7,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 from typing import Callable, Iterable
 
 
 ProgressCallback = Callable[[str], None]
 CommandRunner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
+PASSWORDLESS_HELPER_PATH = Path("/usr/local/libexec/litchi-ntfs-repair")
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,22 @@ def _default_runner(
         timeout=timeout,
         check=False,
     )
+
+
+def passwordless_ntfs_repair_helper() -> Path | None:
+    """返回可信的 root-owned 受限助手；不信任可被普通用户修改的文件。"""
+    try:
+        metadata = PASSWORDLESS_HELPER_PATH.stat()
+    except OSError:
+        return None
+    if (
+        metadata.st_uid != 0
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        or not os.access(PASSWORDLESS_HELPER_PATH, os.X_OK)
+    ):
+        return None
+    return PASSWORDLESS_HELPER_PATH
 
 
 def _mountpoints(item: dict) -> tuple[str, ...]:
@@ -204,14 +223,20 @@ def repair_ntfs_volume(
     progress: ProgressCallback | None = None,
     runner: CommandRunner = _default_runner,
     discoverer: Callable[[], list[NtfsVolume]] | None = None,
+    privileged_helper: Path | None = None,
 ) -> NtfsRepairResult:
     """只读诊断通过后清除 NTFS 脏标记，并通过 UDisks 重新挂载。"""
     normalized_uuid = str(uuid).strip()
     if not normalized_uuid or any(character.isspace() for character in normalized_uuid):
         raise ValueError("NTFS UUID 无效")
-    for tool in ("lsblk", "ntfsfix", "pkexec", "udisksctl"):
+    required_tools = ["lsblk", "pkexec", "udisksctl"]
+    if privileged_helper is None:
+        required_tools.append("ntfsfix")
+    for tool in required_tools:
         if shutil.which(tool) is None:
             raise RuntimeError(f"未找到 {tool}，无法自动修复")
+    if privileged_helper is not None and not privileged_helper.is_absolute():
+        raise RuntimeError("免密修复助手路径必须是绝对路径")
 
     if discoverer is None:
         discoverer = lambda: discover_ntfs_volumes(runner=runner)
@@ -224,8 +249,15 @@ def repair_ntfs_volume(
 
     volume = _target_for_uuid(normalized_uuid, discoverer=discoverer)
     report(f"目标确认：{volume.model or volume.device.name} · {normalized_uuid}")
-    report("正在请求管理员授权并执行只读 NTFS 检查…")
-    dry_run = runner(["pkexec", "ntfsfix", "-n", str(volume.device)], 300)
+    if privileged_helper is None:
+        report("正在请求管理员授权并执行只读 NTFS 检查…")
+        dry_run_command = ["pkexec", "ntfsfix", "-n", str(volume.device)]
+    else:
+        report("正在通过受限免密助手执行只读 NTFS 检查…")
+        dry_run_command = [
+            "pkexec", str(privileged_helper), "check", normalized_uuid,
+        ]
+    dry_run = runner(dry_run_command, 300)
     if dry_run.returncode != 0:
         raise RuntimeError(_failure_detail("只读 NTFS 检查失败，未写入磁盘", dry_run))
     if _hardware_error(dry_run.stdout or ""):
@@ -234,7 +266,12 @@ def repair_ntfs_volume(
 
     volume = _target_for_uuid(normalized_uuid, discoverer=discoverer)
     report("正在修复基础 NTFS 元数据并清除脏标记…")
-    repaired = runner(["pkexec", "ntfsfix", "-d", str(volume.device)], 600)
+    repair_command = (
+        ["pkexec", "ntfsfix", "-d", str(volume.device)]
+        if privileged_helper is None
+        else ["pkexec", str(privileged_helper), "repair", normalized_uuid]
+    )
+    repaired = runner(repair_command, 600)
     if repaired.returncode != 0:
         raise RuntimeError(_failure_detail("NTFS 有限修复失败", repaired))
     if _hardware_error(repaired.stdout or ""):

@@ -61,6 +61,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 COPY . .
 
+# Orbbec SDK writes a relative Log/ directory by default. Keep this location
+# writable when the container runs with the host UID/GID instead of root.
+RUN mkdir -p /app/Log \
+    && chmod 1777 /app/Log
+
 # The vendored Orbbec extension is specifically CPython 3.10, Linux x86_64.
 RUN test "$(uname -m)" = "x86_64" \
     && test -f tools/orbbec_loader/third_party/pyorbbecsdk/pyorbbecsdk.cpython-310-x86_64-linux-gnu.so \

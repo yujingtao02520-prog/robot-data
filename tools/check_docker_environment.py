@@ -40,6 +40,11 @@ def main() -> int:
         action="store_true",
         help="同时要求 NVIDIA GPU、NVENC 驱动能力和 nvidia-smi 可用",
     )
+    parser.add_argument(
+        "--no-gui",
+        action="store_true",
+        help="跳过 PyQt6 校验（用于无 GUI 的纯对齐镜像 align）",
+    )
     args = parser.parse_args()
 
     failures: list[str] = []
@@ -66,7 +71,10 @@ def main() -> int:
     else:
         rejected("CPU 架构", f"vendored Orbbec SDK 不支持 {platform.machine()}")
 
-    for package in ("numpy", "cv2", "PyQt6.QtCore"):
+    packages = ["numpy", "cv2"]
+    if not args.no_gui:
+        packages.append("PyQt6.QtCore")
+    for package in packages:
         try:
             module = importlib.import_module(package)
             version = getattr(module, "__version__", "可导入")

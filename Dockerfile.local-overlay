@@ -1,0 +1,5 @@
+FROM docker.litchibot.internal/data-platform/upload-and-align:20260807
+
+WORKDIR /app
+COPY program /app/program
+COPY configs /app/configs
