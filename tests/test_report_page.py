@@ -39,7 +39,7 @@ class ReportPageTest(unittest.TestCase):
             if dialog.worker is not None:
                 dialog.worker.wait(1000)
             dialog._loaded([(disk, info)])
-            combo = dialog.table.cellWidget(0, 7)
+            combo = dialog.table.cellWidget(0, 8)
             self.assertEqual(str(combo.currentData()), "4")
             combo.setCurrentIndex(combo.findData("6"))
             dialog._accept()
@@ -153,9 +153,10 @@ class ReportPageTest(unittest.TestCase):
                 "02  D2C 批量解析",
                 "03  综合统计报告",
                 "04  结果查看",
+                "05  服务器回流解析",
             ],
         )
-        self.assertEqual(window.page_stack.count(), 6)
+        self.assertEqual(window.page_stack.count(), 7)
         self.assertIsInstance(window.extract_page, ExtractPage)
         self.assertEqual(window.upload_page.__class__.__module__, "program.gui.upload.page")
         window.overview_page.navigate_requested.emit("report")

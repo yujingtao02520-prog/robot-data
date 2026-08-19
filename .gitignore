@@ -45,3 +45,24 @@ Log/
 
 # Maintained as a separate repository
 public-report-site/
+
+# 工位动作片段输出与预览（本地生成，不入库）
+station_previews/
+station_clips/
+station_action_frames/
+data_preview/
+
+# Wrangler / Deployment
+.wrangler/
+
+# Dynamic task queues (generated at runtime)
+configs/task_queue.json
+
+# Large binary / archive artifacts
+*.tar.gz
+*.tar
+*.zip
+*.pkl
+*.bag
+*.npz
+

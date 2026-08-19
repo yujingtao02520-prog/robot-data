@@ -48,10 +48,13 @@ STATION_PRESETS: tuple[tuple[str, str], ...] = (
     ("还湘 - 切菜1号（右）", "还湘（世纪金源店）/其他中餐烹饪人员/切菜1号员工（右）"),
     ("还湘 - 切菜2号（左）", "还湘（世纪金源店）/其他中餐烹饪人员/切菜2号员工（左）"),
     ("船歌饺子 - 包饺子人员", "船歌饺子（世纪金源店）/中式面点师/包饺子人员"),
-    ("船歌饺子 - 凉菜摊位", "船歌饺子（世纪金源店）/中式面点师/凉菜摊位"),
+    ("船歌饺子 - 凉菜摊位", "船歌饺子（世纪金源店）/其他中餐烹饪人员/凉菜摊位"),
     ("茶百道 - 切水果煮茶", "茶百道（世纪金源店）/其他调酒和茶艺人员/切水果、煮茶人员"),
     ("霸王茶姬 - 切水果", "霸王茶姬（世纪金源店）/其他调酒和茶艺人员/切水果人员"),
     ("柠季 - 切水果人员", "北京合生汇拧季柠檬茶店/其他调酒和茶艺人员/切水果人员"),
+    ("淡马茶室 - 切水果煮茶摊位", "淡马茶室（浙江杭州店）/其他调酒和茶艺人员/切水果煮茶摊位"),
+    ("深圳机加工 - 机床加工人员", "深圳机加工/机械冷加工人员/机床加工人员"),
+    ("赵师傅三明治 - 三明治制作人员", "赵师傅三明治（陕西西安店）/其他西餐烹饪人员/三明治制作人员"),
 )
 
 
@@ -216,12 +219,16 @@ class PipelinePage(QWidget):
         self._refresh_status()
 
     def stop_pipeline(self) -> None:
-        if self.process is None:
+        if self.process is not None:
+            self.process.terminate()
+            if not self.process.waitForFinished(3000):
+                self.process.kill()
+            self._append_log("[已停止]\n")
             return
-        self.process.terminate()
-        if not self.process.waitForFinished(3000):
-            self.process.kill()
-        self._append_log("[已停止]\n")
+        # 停止外部（CLI 启动）的流水线实例：发 SIGTERM，当前批次进度会丢失，下轮自动重解析
+        for pid in _find_pipeline_pids():
+            subprocess.run(["kill", str(pid)], check=False)
+        self._append_log("[已向外部实例发送停止信号]\n")
 
     def is_running(self) -> bool:
         return self.process is not None and self.process.state() != QProcess.ProcessState.NotRunning
@@ -262,12 +269,12 @@ class PipelinePage(QWidget):
         if own:
             self.status_label.setText(f"状态：运行中（PID {self.process.processId()}，本页启动）")
         elif external_pids:
-            self.status_label.setText(f"状态：运行中（PID {external_pids[0]}，外部启动，仅监控）")
+            self.status_label.setText(f"状态：运行中（PID {external_pids[0]}，外部启动，可停止）")
             self._tail_log_file()
         else:
             self.status_label.setText("状态：未运行")
         self.start_button.setEnabled(not own and not external_pids)
-        self.stop_button.setEnabled(own)
+        self.stop_button.setEnabled(own or bool(external_pids))
 
         # 进度状态文件（脚本各阶段实时写入）
         status = {}

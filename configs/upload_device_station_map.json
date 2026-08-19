@@ -5,10 +5,14 @@
     "CL8L56301E4": {"station_id": "1", "station_name": "湖嗦（世纪金源店）- 出餐人员"},
     "CL8L563012F": {"station_id": "2", "station_name": "湖嗦（世纪金源店）- 配菜人员"},
     "CL8L5630149": {"station_id": "3", "station_name": "船歌饺子（世纪金源店）- 包饺子人员"},
+    "CL8L56301L7": {"station_id": "3", "station_name": "船歌饺子（世纪金源店）- 包饺子人员"},
     "CL8L56301P1": {"station_id": "4", "station_name": "还湘（世纪金源店）- 切菜1号员工（右）"},
     "CL8L56301E5": {"station_id": "5", "station_name": "茶百道（世纪金源店）- 切水果、煮茶人员"},
     "CL8L56300YL": {"station_id": "6", "station_name": "霸王茶姬（世纪金源店）- 切水果人员"},
     "CL8L56301JV": {"station_id": "7", "station_name": "船歌饺子（世纪金源店）- 凉菜摊位"},
-    "CL8L56300K2": {"station_id": "8", "station_name": "还湘（世纪金源店）- 切菜2号员工（左）"}
+    "CL8L56300K2": {"station_id": "8", "station_name": "还湘（世纪金源店）- 切菜2号员工（左）"},
+    "CL8L56301V8": {"station_id": "9", "station_name": "北京合生汇拧季柠檬茶店- 切水果人员"},
+    "CL8L563018R": {"station_id": "11", "station_name": "深圳机加工- 机床加工人员"},
+    "CL8L56300P0": {"station_id": "12", "station_name": "赵师傅三明治（陕西西安店）- 三明治制作人员"}
   }
 }

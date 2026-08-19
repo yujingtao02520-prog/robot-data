@@ -49,6 +49,33 @@ class UploadBackendTest(unittest.TestCase):
             "北京合生汇拧季柠檬茶店/其他调酒和茶艺人员/切水果人员",
         )
 
+    def test_danma_hangzhou_tea_station_uses_beverage_tree(self) -> None:
+        station = STATION_BY_ID["10"]
+        self.assertEqual(station.name, "淡马茶室（浙江杭州店）- 切水果煮茶摊位")
+        self.assertEqual(
+            station.relative_path,
+            "住宿和餐饮业/餐饮业/饮料及冷饮服务/其他饮料及冷饮服务/"
+            "淡马茶室（浙江杭州店）/其他调酒和茶艺人员/切水果煮茶摊位",
+        )
+
+    def test_shenzhen_machine_machining_station_uses_manufacturing_tree(self) -> None:
+        station = STATION_BY_ID["11"]
+        self.assertEqual(station.name, "深圳机加工- 机床加工人员")
+        self.assertEqual(
+            station.relative_path,
+            "制造业/金属制品业/机械零部件加工/机械零部件加工/"
+            "深圳机加工/机械冷加工人员/机床加工人员",
+        )
+
+    def test_zhao_shifu_xian_sandwich_station_uses_fast_food_tree(self) -> None:
+        station = STATION_BY_ID["12"]
+        self.assertEqual(station.name, "赵师傅三明治（陕西西安店）- 三明治制作人员")
+        self.assertEqual(
+            station.relative_path,
+            "住宿和餐饮业/餐饮业/快餐服务/快餐服务/"
+            "赵师傅三明治（陕西西安店）/其他西餐烹饪人员/三明治制作人员",
+        )
+
     def test_legacy_backend_imports_point_to_split_modules(self) -> None:
         import program.upload as facade
         from program.uploading.models import UploadTask as ModelUploadTask

@@ -1,6 +1,6 @@
 {
   "schema": "litchi.tree_translation_cn_en.v1",
-  "description": "litchi_data 中文目录段 → test-1 英文目录段映射。由 litchi_data 与 test-1 两边共有的 8 个录制目录位置配对推导，7/8 完全吻合；凉菜摊位为推断后经人工确认。未命中段脚本会告警并按原文保留。",
+  "description": "litchi_data 中文目录段 → litchi_processed_data 英文目录段映射。由两树共有的录制目录位置配对推导；凉菜摊位为推断后经人工确认；深圳机加工、赵师傅三明治为新摊位人工拟定段名。未命中段脚本会告警并按原文保留。",
   "map": {
     "住宿和餐饮业": "Accommodation_and_Food_Service_Activities",
     "餐饮业": "Food_and_Beverage_Services",
@@ -23,6 +23,16 @@
     "包饺子人员": "Dumpling_Making_Staff",
     "切水果人员": "Fruit_Cutting_Staff",
     "切水果、煮茶人员": "Fruit_Cutting_and_Tea_Brewing_Staff",
-    "凉菜摊位": "Cold_Dish_Station"
+    "凉菜摊位": "Cold_Dish_Station",
+    "快餐服务": "Fast_Food_Services",
+    "赵师傅三明治（陕西西安店）": "Zhao_Shifu_Sandwich_(Shaanxi_Xian_Store)",
+    "其他西餐烹饪人员": "Other_Western_Culinary_Personnel",
+    "三明治制作人员": "Sandwich_Making_Staff",
+    "制造业": "Manufacturing",
+    "金属制品业": "Fabricated_Metal_Products",
+    "机械零部件加工": "Machinery_Parts_Machining",
+    "深圳机加工": "Shenzhen_Machining",
+    "机械冷加工人员": "Mechanical_Cold_Working_Personnel",
+    "机床加工人员": "Machine_Tool_Operating_Staff"
   }
 }

@@ -1,0 +1,8 @@
+# Keep-aware align：align:20260811 + tools/keep_extract.py 过滤入口。
+# 把宿主机 local_parse_pipeline.py 的 hand check keep 过滤规则搬进镜像，容器
+# 自身即可"只解析 decision=keep 的 Bag"，适配共绩云等无宿主机编排脚本的托管环境。
+#   docker run --rm -v /data:/data <img> python tools/keep_extract.py /data --output /out
+#   --no-keep-only 解析全部；--dry-run 只看过滤结果；其余参数透传给 program extract。
+FROM docker.litchibot.internal/data-platform/align:20260811
+COPY tools/keep_extract.py ./tools/keep_extract.py
+CMD ["python", "tools/keep_extract.py", "--help"]

@@ -20,13 +20,13 @@
   有则暂停传输并每 --pause-interval 秒重查，上传结束后自动恢复；本地解析阶段
   不占网络，不暂停。
 
-产物传回 --processed-root，按 test-1 的英文文件树格式：
+产物传回 --processed-root（litchi_processed_data 英文文件树）：
   <processed-root>/<英文相对路径>/<录制目录>/<bag_stem>/raw_data/
     ├── <bag>.bag                （硬链接自 litchi_data，不占双份空间）
     ├── camera_intrinsics.json
     ├── rgb/ depth/ rgb.mp4 imu.csv manifest.json rgb_depth_matches.csv
 目录段翻译见 configs/tree_translation_cn_en.json（--translation-map 可换），
-日期目录段的 '.' 改成 '_'（与 test-1 一致：2026.7.13 → 2026_7_13）。
+日期目录段的 '.' 改成 '_'（2026.7.13 → 2026_7_13）。
 
 用法：
   python3 tools/local_parse_pipeline.py --dry-run     # 只扫描并打印计划
@@ -214,7 +214,7 @@ def load_ledger_completed(ledger: Path) -> set[str]:
 
 
 def target_paths(args, bag: Bag) -> tuple[str, str]:
-    """bag → processed 树的 raw_data 目录与 manifest 路径（test-1 英文格式）。
+    """bag → processed 树的 raw_data 目录与 manifest 路径（litchi_processed_data 英文格式）。
 
     行业/品类/门店/岗位段按翻译表转英文；日期段 '.' → '_'；未命中翻译表的段
     保留原文并告警一次（防止新门店静默生成中文目录）。
